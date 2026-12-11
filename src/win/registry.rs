@@ -3,7 +3,14 @@
 //! The value names match the original C++ app exactly so that an existing
 //! installation keeps its customisations.
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, REG_VALUE_TYPE,
+};
 
 pub const REG_SUBKEY: &str = r"Software\SnapAll";
 
@@ -66,11 +73,211 @@ impl Settings {
     /// Reads the settings from the registry, falling back to the defaults for
     /// any value that is missing or invalid.
     pub fn load() -> Self {
-        todo!()
+        let mut settings = Settings::default();
+
+        // A missing or unreadable value must leave the default alone: reading
+        // "0" out of a failed lookup is what turned the mark colour black in
+        // the original app.
+        if let Some(value) = read_dword("MarkColor") {
+            settings.mark_color = value;
+        }
+        if let Some(value) = read_dword("JpegQuality") {
+            settings.jpeg_quality = value.clamp(1, 100) as u8;
+        }
+        if let Some(value) = read_dword("RegionMods") {
+            settings.region_mods = value;
+        }
+        if let Some(value) = read_dword("RegionVk") {
+            settings.region_vk = value;
+        }
+        // The value names stay `FullMods`/`FullVk`: the shortcut used to mean
+        // "capture the whole screen", renaming it would drop the user's
+        // customised combination.
+        if let Some(value) = read_dword("FullMods") {
+            settings.active_mods = value;
+        }
+        if let Some(value) = read_dword("FullVk") {
+            settings.active_vk = value;
+        }
+        if let Some(value) = read_dword("UseProcessFolder") {
+            settings.use_process_folder = value != 0;
+        }
+        if let Some(value) = read_dword("Elevate") {
+            settings.elevate = value != 0;
+        }
+        if let Some(value) = read_dword("AutoCopyOnSave") {
+            settings.auto_copy_on_save = value != 0;
+        }
+        if let Some(value) = read_string("SaveRoot") {
+            if !value.is_empty() {
+                settings.save_root = value;
+            }
+        }
+
+        settings
     }
 
     /// Writes the settings back to the registry.
     pub fn save(&self) -> Result<()> {
-        todo!()
+        write_dword("MarkColor", self.mark_color)?;
+        write_dword(
+            "JpegQuality",
+            u32::from(self.jpeg_quality.clamp(1, 100)),
+        )?;
+        write_dword("RegionMods", self.region_mods)?;
+        write_dword("RegionVk", self.region_vk)?;
+        write_dword("FullMods", self.active_mods)?;
+        write_dword("FullVk", self.active_vk)?;
+        write_dword(
+            "UseProcessFolder",
+            u32::from(self.use_process_folder),
+        )?;
+        write_dword("Elevate", u32::from(self.elevate))?;
+        write_dword("AutoCopyOnSave", u32::from(self.auto_copy_on_save))?;
+        write_string("SaveRoot", &self.save_root)?;
+        Ok(())
     }
+}
+
+/// A NUL-terminated UTF-16 copy of `text`.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Reads a `REG_DWORD` value. `None` means "not there" or "not readable".
+fn read_dword(name: &str) -> Option<u32> {
+    let subkey = wide(REG_SUBKEY);
+    let value_name = wide(name);
+
+    let mut data: u32 = 0;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // RegGetValueW wants the buffer size on input; the return code tells us
+    // whether the value was really there.
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut u32 as *mut std::ffi::c_void),
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    Some(data)
+}
+
+/// Reads a `REG_SZ` value. `None` means "not there" or "not readable".
+fn read_string(name: &str) -> Option<String> {
+    let subkey = wide(REG_SUBKEY);
+    let value_name = wide(name);
+
+    let mut size: u32 = 0;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            None,
+            Some(&mut size),
+        )
+    };
+    if status != ERROR_SUCCESS || size == 0 {
+        return None;
+    }
+
+    let mut buffer = vec![0u16; size as usize / 2 + 1];
+    let mut written = size;
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value_name.as_ptr()),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buffer.as_mut_ptr() as *mut u16 as *mut std::ffi::c_void),
+            Some(&mut written),
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+
+    let units = &buffer[..(written as usize / 2).min(buffer.len())];
+    // The stored string is NUL terminated; drop the terminator.
+    let units = units.split(|&unit| unit == 0).next().unwrap_or(units);
+    String::from_utf16(units).ok()
+}
+
+/// Writes a value of an arbitrary type into the settings key.
+fn write_value(name: &str, value_type: REG_VALUE_TYPE, data: &[u8]) -> Result<()> {
+    let subkey = wide(REG_SUBKEY);
+    let value_name = wide(name);
+
+    let mut key = HKEY::default();
+    // SAFETY: `key` is a valid out-parameter for the whole call.
+    let mut status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if status == ERROR_FILE_NOT_FOUND {
+        // SAFETY: same out-parameter contract as above.
+        status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+    }
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "could not open HKCU\\{REG_SUBKEY} for writing (code {})",
+            status.0
+        ));
+    }
+
+    // SAFETY: `key` is an open registry key and `data` outlives the call.
+    let result = unsafe {
+        RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, value_type, Some(data))
+    };
+    // SAFETY: closing the key we just opened.
+    unsafe { RegCloseKey(key) };
+
+    if result != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "could not write the registry value {name} (code {})",
+            result.0
+        ));
+    }
+    Ok(())
+}
+
+fn write_dword(name: &str, value: u32) -> Result<()> {
+    write_value(name, REG_DWORD, &value.to_le_bytes())
+}
+
+fn write_string(name: &str, value: &str) -> Result<()> {
+    let units = wide(value);
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    write_value(name, REG_SZ, &bytes).with_context(|| format!("could not write {name}"))
 }

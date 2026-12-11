@@ -1,7 +1,57 @@
 //! The background agent: a dedicated Win32 thread that owns the tray icon and
 //! the global hotkeys, and reports user actions back to the app.
 
-use anyhow::Result;
+use anyhow::{anyhow, Context, Result};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{mpsc as std_mpsc, Mutex};
+use std::thread::JoinHandle;
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Shell::{
+    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HCURSOR, HICON,
+    LoadImageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, IMAGE_ICON,
+    LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+};
+
+use crate::win::registry::Settings;
+
+/// Class name of the hidden window that owns the tray icon.
+const WINDOW_CLASS: &str = "SnapAllV2AgentWindow";
+/// Title of the hidden window.
+const WINDOW_TITLE: &str = "SnapAll";
+/// Identifier of the tray icon.
+const TRAY_ICON_ID: u32 = 1;
+/// Message the shell sends to the tray icon owner.
+const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+/// Resource id of the embedded application icon.
+const ICON_RESOURCE_ID: usize = 101;
+
+const HOTKEY_REGION: i32 = 1;
+const HOTKEY_ACTIVE_WINDOW: i32 = 2;
+
+const MENU_REGION: usize = 1001;
+const MENU_FULL: usize = 1002;
+const MENU_SETTINGS: usize = 1003;
+const MENU_EXIT: usize = 1004;
+const MENU_ACTIVE_WINDOW: usize = 1005;
+
+// The original app is Chinese; keep its wording.
+const LABEL_REGION: &str = "区域截图";
+const LABEL_ACTIVE_WINDOW: &str = "活动窗口截图";
+const LABEL_FULL: &str = "整屏截图";
+const LABEL_SETTINGS: &str = "设置...";
+const LABEL_EXIT: &str = "退出";
 
 /// A user-visible action requested from the tray icon or a hotkey.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -18,12 +68,426 @@ pub enum AppCommand {
     Quit,
 }
 
+/// The channel the agent reports user actions to.
+static COMMANDS: Mutex<Option<async_channel::Sender<AppCommand>>> = Mutex::new(None);
+/// Set once the agent has been asked to stop.
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Id of the agent thread, needed to wake its message loop.
+static AGENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+
 /// Handle to the running agent thread. Dropping it stops the thread.
 pub struct AgentHandle {
-    _private: (),
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AgentHandle {
+    /// Stops the agent thread and waits for it to finish.
+    pub fn stop(&mut self) {
+        request_stop();
+        if let Some(thread) = self.thread.take() {
+            if thread.thread().id() == std::thread::current().id() {
+                // Never wait for ourselves; dropping the handle detaches it.
+                drop(thread);
+            } else {
+                let _ = thread.join();
+            }
+        }
+    }
+}
+
+impl Drop for AgentHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Starts the agent thread. `commands` receives every user action.
 pub fn spawn(commands: async_channel::Sender<AppCommand>) -> Result<AgentHandle> {
-    todo!()
+    let (ready_tx, ready_rx) = std_mpsc::channel::<Result<isize, String>>();
+
+    {
+        let mut slot = COMMANDS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(commands);
+    }
+
+    let thread = std::thread::Builder::new()
+        .name("snapall-agent".to_string())
+        .spawn(move || run_agent(ready_tx))
+        .context("could not start the agent thread")?;
+
+    match ready_rx.recv() {
+        Ok(Ok(_window)) => Ok(AgentHandle { thread: Some(thread) }),
+        Ok(Err(message)) => {
+            let _ = thread.join();
+            Err(anyhow!(message))
+        }
+        Err(_) => {
+            let _ = thread.join();
+            Err(anyhow!("the agent thread stopped before it created its window"))
+        }
+    }
+}
+
+/// The body of the agent thread.
+fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
+    let class_name = wide(WINDOW_CLASS);
+    let title = wide(WINDOW_TITLE);
+
+    // SAFETY: querying the handle of the running module has no preconditions.
+    let module = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
+        Ok(module) => module,
+        Err(error) => {
+            let _ = ready.send(Err(format!("GetModuleHandleW failed: {error}")));
+            return;
+        }
+    };
+    let instance = HINSTANCE(module.0);
+
+    // SAFETY: the class description is a valid, initialised structure and the
+    // class name outlives the registration.
+    let registered = unsafe {
+        let class = WNDCLASSW {
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(window_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: HICON(std::ptr::null_mut()),
+            hCursor: HCURSOR(std::ptr::null_mut()),
+            hbrBackground: HBRUSH(std::ptr::null_mut()),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+        };
+        RegisterClassW(&class)
+    };
+    if registered == 0 {
+        let error = windows::core::Error::from_thread();
+        let _ = ready.send(Err(format!("RegisterClassW failed: {error}")));
+        return;
+    }
+
+    // SAFETY: the window is created with a registered class and a valid
+    // instance handle; the hidden window only exists to own the tray icon.
+    let window = match unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    } {
+        Ok(window) => window,
+        Err(error) => {
+            let _ = ready.send(Err(format!("CreateWindowExW failed: {error}")));
+            // SAFETY: the class was registered above.
+            let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(instance)) };
+            return;
+        }
+    };
+
+    // SAFETY: the agent thread owns the message queue from here on.
+    AGENT_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    let _ = ready.send(Ok(window.0 as isize));
+
+    let icon = load_tray_icon(instance);
+    let tray = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+        uCallbackMessage: TRAY_CALLBACK_MESSAGE,
+        hIcon: icon,
+        szTip: tip_buffer(WINDOW_TITLE),
+        ..Default::default()
+    };
+    // SAFETY: the notification data is fully initialised.
+    let tray_added = unsafe { Shell_NotifyIconW(NIM_ADD, &tray) }.as_bool();
+    if !tray_added {
+        eprintln!("[snapall] warning: the tray icon could not be added");
+    }
+
+    register_hotkeys(window);
+
+    loop {
+        let mut message = MSG::default();
+        // SAFETY: the message structure is a valid out-parameter.
+        let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+        if result.0 <= 0 {
+            // 0 means WM_QUIT, negative means an error.
+            break;
+        }
+        // SAFETY: the message came from the queue.
+        unsafe {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+        if STOP_REQUESTED.load(Ordering::SeqCst) {
+            break;
+        }
+    }
+
+    if tray_added {
+        // SAFETY: the notification data is still valid and the icon is ours.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray) };
+    }
+    // SAFETY: the window was created by this thread.
+    let _ = unsafe { DestroyWindow(window) };
+    // SAFETY: the class was registered by this thread.
+    let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(instance)) };
+    if !icon.is_invalid() {
+        // SAFETY: the icon was loaded by this thread and is not in use anymore.
+        let _ = unsafe { DestroyIcon(icon) };
+    }
+
+    COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+}
+
+/// The window procedure of the hidden agent window.
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_HOTKEY => {
+            match wparam.0 as i32 {
+                HOTKEY_REGION => send_command(AppCommand::Region),
+                HOTKEY_ACTIVE_WINDOW => send_command(AppCommand::ActiveWindow),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            if let Some(command) = menu_command(wparam.0 & 0xFFFF) {
+                send_command(command);
+            }
+            LRESULT(0)
+        }
+        TRAY_CALLBACK_MESSAGE => {
+            match lparam.0 as u32 & 0xFFFF {
+                WM_RBUTTONUP => show_tray_menu(window),
+                WM_LBUTTONDBLCLK => send_command(AppCommand::Region),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            // SAFETY: posting WM_QUIT ends the message loop of this thread.
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => {
+            // SAFETY: the default window procedure handles every message we
+            // do not care about.
+            unsafe { CallWindowProcW(Some(default_window_proc), window, message, wparam, lparam) }
+        }
+    }
+}
+
+/// The default window procedure, in the ABI the window manager expects.
+unsafe extern "system" fn default_window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: the default window procedure handles every message.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// Maps a tray menu id to the command it triggers.
+fn menu_command(id: usize) -> Option<AppCommand> {
+    match id {
+        MENU_REGION => Some(AppCommand::Region),
+        MENU_ACTIVE_WINDOW => Some(AppCommand::ActiveWindow),
+        MENU_FULL => Some(AppCommand::FullScreen),
+        MENU_SETTINGS => Some(AppCommand::Settings),
+        MENU_EXIT => Some(AppCommand::Quit),
+        _ => None,
+    }
+}
+
+/// Forwards a command to the app. Never blocks.
+fn send_command(command: AppCommand) {
+    let sender = COMMANDS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let Some(sender) = sender else {
+        return;
+    };
+    if sender.try_send(command).is_err() {
+        // The app dropped the receiver: it is shutting down.
+        request_stop();
+    }
+}
+
+/// Asks the agent thread to leave its message loop.
+fn request_stop() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    let thread_id = AGENT_THREAD_ID.load(Ordering::SeqCst);
+    if thread_id != 0 {
+        // SAFETY: posting WM_QUIT to our own thread queue is safe.
+        let _ = unsafe { PostThreadMessageW(thread_id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// Shows the tray context menu and dispatches the selected entry.
+fn show_tray_menu(window: HWND) {
+    // SAFETY: creating a popup menu has no preconditions.
+    let menu = match unsafe { CreatePopupMenu() } {
+        Ok(menu) => menu,
+        Err(error) => {
+            eprintln!("[snapall] warning: the tray menu could not be created: {error}");
+            return;
+        }
+    };
+
+    let region = wide(LABEL_REGION);
+    let active_window = wide(LABEL_ACTIVE_WINDOW);
+    let full = wide(LABEL_FULL);
+    let settings = wide(LABEL_SETTINGS);
+    let exit = wide(LABEL_EXIT);
+
+    // SAFETY: the menu handle is valid and the labels are NUL-terminated UTF-16
+    // buffers that outlive the calls.
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING, MENU_REGION, PCWSTR(region.as_ptr()));
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_ACTIVE_WINDOW,
+            PCWSTR(active_window.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_STRING, MENU_FULL, PCWSTR(full.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, PCWSTR(settings.as_ptr()));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, MENU_EXIT, PCWSTR(exit.as_ptr()));
+
+        let mut cursor = POINT::default();
+        let _ = GetCursorPos(&mut cursor);
+        // The window has to own the foreground before the menu is tracked,
+        // otherwise the menu dismisses itself right away.
+        let _ = SetForegroundWindow(window);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            cursor.x,
+            cursor.y,
+            None,
+            window,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
+
+        if selected.0 != 0 {
+            // The menu dispatches through WM_COMMAND, exactly like the
+            // original app, so there is a single place that maps ids.
+            let _ = PostMessageW(
+                Some(window),
+                WM_COMMAND,
+                WPARAM(selected.0 as usize),
+                LPARAM(0),
+            );
+        }
+    }
+}
+
+/// Registers the global hotkeys. A hotkey that is already owned by another
+/// application is reported but does not stop the app.
+fn register_hotkeys(window: HWND) {
+    let settings = Settings::load();
+
+    if settings.region_vk != 0 {
+        // SAFETY: the window is valid and the id is unique.
+        let result = unsafe {
+            RegisterHotKey(
+                Some(window),
+                HOTKEY_REGION,
+                HOT_KEY_MODIFIERS(settings.region_mods),
+                settings.region_vk,
+            )
+        };
+        if result.is_err() {
+            eprintln!(
+                "[snapall] warning: the region hotkey (Alt+Shift+F) could not be registered, \
+                 another application is probably using it"
+            );
+        }
+    }
+
+    if settings.active_vk != 0 {
+        // MOD_NOREPEAT keeps a held key from firing the action repeatedly.
+        // SAFETY: the window is valid and the id is unique.
+        let result = unsafe {
+            RegisterHotKey(
+                Some(window),
+                HOTKEY_ACTIVE_WINDOW,
+                HOT_KEY_MODIFIERS(settings.active_mods | MOD_NOREPEAT.0),
+                settings.active_vk,
+            )
+        };
+        if result.is_err() {
+            eprintln!(
+                "[snapall] warning: the active-window hotkey (PrintScreen) is already \
+                 owned by another application"
+            );
+        }
+    }
+}
+
+/// Loads the embedded application icon for the tray.
+fn load_tray_icon(instance: HINSTANCE) -> HICON {
+    // MAKEINTRESOURCE is not exposed by the `windows` crate; the resource id
+    // travels in the low 16 bits of the pointer.
+    let resource = PCWSTR(ICON_RESOURCE_ID as *const u16);
+    // SAFETY: the resource id is valid and the module is the running exe.
+    match unsafe { LoadImageW(Some(instance), resource, IMAGE_ICON, 0, 0, LR_DEFAULTSIZE) } {
+        Ok(handle) => {
+            eprintln!(
+                "[snapall] tray icon resource {ICON_RESOURCE_ID} loaded (handle {})",
+                handle.0 as usize
+            );
+            HICON(handle.0)
+        }
+        Err(error) => {
+            // The tray entry is still added, just without an icon.
+            eprintln!(
+                "[snapall] warning: the tray icon resource {ICON_RESOURCE_ID} could not be \
+                 loaded: {error}"
+            );
+            HICON(std::ptr::null_mut())
+        }
+    }
+}
+
+/// Builds the NUL-padded tooltip of the tray icon.
+fn tip_buffer(text: &str) -> [u16; 128] {
+    let mut tip = [0u16; 128];
+    for (index, unit) in text.encode_utf16().enumerate() {
+        if index >= tip.len() {
+            break;
+        }
+        tip[index] = unit;
+    }
+    tip
+}
+
+/// A NUL-terminated UTF-16 copy of `text`.
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
 }

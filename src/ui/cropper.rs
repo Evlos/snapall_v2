@@ -206,6 +206,8 @@ pub struct Cropper {
     hover: Option<ToolButton>,
     /// The keyboard focus, needed for the keyboard shortcuts.
     focus: FocusHandle,
+    /// The colour the user picked in the colour dialog, once it is there.
+    color_pick: Option<std::sync::mpsc::Receiver<Option<u32>>>,
     /// The number of frames rendered so far; the window is positioned on the
     /// first one.
     frame: u32,
@@ -247,6 +249,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         },
         hover: None,
         focus: cx.focus_handle(),
+        color_pick: None,
         frame: 0,
         ready: false,
     };
@@ -760,8 +763,22 @@ impl Cropper {
     fn activate(&mut self, button: ToolButton, window: &mut Window) {
         match button {
             ToolButton::Color => {
-                // The colour is picked in the settings dialog.
-                self.settings = Settings::load();
+                // The colour picker blocks until it is closed, so it runs on
+                // its own thread and hands the result back over a channel.
+                if self.color_pick.is_none() {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    self.color_pick = Some(receiver);
+                    let current = self.settings.mark_color;
+                    // The picker belongs to the cropper, so that it opens in
+                    // front of it instead of behind it.
+                    let owner = window_handle(window);
+                    std::thread::spawn(move || {
+                        let owner = owner
+                            .map(|hwnd| HWND(hwnd as *mut core::ffi::c_void))
+                            .unwrap_or(HWND(std::ptr::null_mut()));
+                        let _ = sender.send(crate::ui::settings::pick_color(owner, current));
+                    });
+                }
             }
             ToolButton::Arrow => self.tool = Tool::Arrow,
             ToolButton::Rect => self.tool = Tool::Rect,
@@ -807,6 +824,26 @@ impl Cropper {
 impl Render for Cropper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
+
+        // Take the colour the picker returned, if it has returned already.
+        if let Some(receiver) = &self.color_pick {
+            if let Ok(picked) = receiver.try_recv() {
+                self.color_pick = None;
+                if let Some(color) = picked {
+                    self.settings.mark_color = color;
+                    // The annotations that are already on the screen change
+                    // with it, so that the colour on the screen is always the
+                    // colour the next annotation gets.
+                    for mark in &mut self.marks {
+                        mark.color = color;
+                    }
+                    self.push_history();
+                    if let Err(error) = self.settings.save() {
+                        eprintln!("[snapall] warning: the settings could not be saved: {error}");
+                    }
+                }
+            }
+        }
 
         if self.frame == 1 {
             self.position_window(window);

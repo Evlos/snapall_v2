@@ -16,7 +16,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{GetSysColorBrush, SYS_COLOR_INDEX};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CHOOSECOLORW, CHOOSECOLOR_FLAGS};
+use windows::Win32::UI::Controls::Dialogs::{
+    ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE,
 };
@@ -116,10 +118,12 @@ fn run() -> Result<()> {
 unsafe fn run_inner() -> Result<()> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 
+    let class_name = wide(WINDOW_CLASS);
+    let title = wide("设置");
     let class = WNDCLASSW {
         lpfnWndProc: Some(settings_window_proc),
         hInstance: instance,
-        lpszClassName: PCWSTR(wide(WINDOW_CLASS).as_ptr()),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
         hbrBackground: GetSysColorBrush(SYS_COLOR_INDEX(15)), // COLOR_BTNFACE
         ..Default::default()
     };
@@ -137,8 +141,8 @@ unsafe fn run_inner() -> Result<()> {
 
     let owner = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        PCWSTR(wide(WINDOW_CLASS).as_ptr()),
-        PCWSTR(wide("设置").as_ptr()),
+        PCWSTR(class_name.as_ptr()),
+        PCWSTR(title.as_ptr()),
         WS_OVERLAPPED | WS_POPUP,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -153,6 +157,9 @@ unsafe fn run_inner() -> Result<()> {
     SetWindowLongPtrW(owner, GWLP_USERDATA, Box::into_raw(state) as isize);
 
     create_controls(owner)?;
+    // The controls only exist after they have been created, so this is where
+    // they get their values.
+    fill_controls(owner);
 
     // Centre the window on the screen.
     center(owner);
@@ -426,12 +433,6 @@ unsafe extern "system" fn settings_window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        windows::Win32::UI::WindowsAndMessaging::WM_CREATE => {
-            // The controls are created in `run_inner`; here we only fill them
-            // with the current values.
-            unsafe { fill_controls(window) };
-            LRESULT(0)
-        }
         windows::Win32::UI::WindowsAndMessaging::WM_COMMAND => {
             let id = wparam.0 & 0xFFFF;
             match id {
@@ -530,8 +531,9 @@ unsafe fn record_hotkey(window: HWND, virtual_key: u32) {
 /// Opens the folder picker for the save directory.
 unsafe fn pick_save_root(window: HWND) {
     let mut info: BROWSEINFOW = std::mem::zeroed();
+    let title = wide("选择截图保存目录");
     info.hwndOwner = window;
-    info.lpszTitle = PCWSTR(wide("选择截图保存目录").as_ptr());
+    info.lpszTitle = PCWSTR(title.as_ptr());
     info.ulFlags = BIF_RETURNONLYFSDIRS;
 
     let pidl = SHBrowseForFolderW(&info);
@@ -560,13 +562,36 @@ unsafe fn pick_mark_color(window: HWND) {
         hwndOwner: window,
         rgbResult: COLORREF(state.settings.mark_color),
         lpCustColors: state.custom_colors.as_mut_ptr(),
-        Flags: CHOOSECOLOR_FLAGS(0),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
         ..Default::default()
     };
 
     // SAFETY: the structure is filled in completely before the call.
     if unsafe { ChooseColorW(&mut chooser) }.as_bool() {
         state.settings.mark_color = chooser.rgbResult.0;
+    }
+}
+
+/// Opens the colour picker and returns the colour the user chose.
+///
+/// Returns `None` when the picker was cancelled. The call blocks until the
+/// picker is closed, so it belongs on a thread of its own.
+pub fn pick_color(owner: HWND, color: u32) -> Option<u32> {
+    let mut custom = [COLORREF(0); 16];
+    let mut chooser = CHOOSECOLORW {
+        lStructSize: std::mem::size_of::<CHOOSECOLORW>() as u32,
+        hwndOwner: owner,
+        rgbResult: COLORREF(color),
+        lpCustColors: custom.as_mut_ptr(),
+        Flags: CC_FULLOPEN | CC_RGBINIT,
+        ..Default::default()
+    };
+
+    // SAFETY: the structure is filled in completely before the call.
+    if unsafe { ChooseColorW(&mut chooser) }.as_bool() {
+        Some(chooser.rgbResult.0)
+    } else {
+        None
     }
 }
 

@@ -6,19 +6,20 @@
 use crate::image::BgraImage;
 use anyhow::Result;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
-    SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, InvalidateRect,
+    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HALFTONE, SRCCOPY,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    PostQuitMessage, RegisterClassW, SetTimer, SetWindowPos, TranslateMessage, HWND_TOPMOST, MSG,
-    WNDCLASSW, WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WNDCLASSW,
+    WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// Class name of the thumbnail toast window.
@@ -28,8 +29,10 @@ const TOAST_WIDTH: i32 = 240;
 const TOAST_HEIGHT: i32 = 160;
 /// Distance between the toast and the edge of the monitor.
 const TOAST_MARGIN: i32 = 16;
-/// How long the toast stays fully visible, in milliseconds.
+/// How long the toast is shown, in milliseconds.
 const TOAST_FADE_MS: u32 = 260;
+/// How often the fade is stepped, in milliseconds.
+const TOAST_FADE_STEP_MS: u32 = 30;
 /// Timer id used for the fade-out.
 const TIMER_FADE: usize = 1;
 
@@ -119,6 +122,8 @@ pub fn show_save_thumbnail(image: &BgraImage, screen_rect: RECT) -> Result<()> {
 /// The state of the toast window.
 struct Toast {
     image: BgraImage,
+    /// The moment the toast was shown.
+    shown_at: std::time::Instant,
 }
 
 /// Shows the toast window and keeps it alive until the fade-out is done.
@@ -128,10 +133,11 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 
+        let class_name = wide(TOAST_CLASS);
         let class = WNDCLASSW {
             lpfnWndProc: Some(toast_window_proc),
             hInstance: instance,
-            lpszClassName: PCWSTR(wide(TOAST_CLASS).as_ptr()),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
             ..Default::default()
         };
         // Registering the class twice is not fatal for us.
@@ -139,12 +145,14 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
 
         let state = Box::new(Toast {
             image: image.clone(),
+            shown_at: std::time::Instant::now(),
         });
 
+        let title = wide("");
         let window = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            PCWSTR(wide(TOAST_CLASS).as_ptr()),
-            PCWSTR(wide("").as_ptr()),
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
             WS_POPUP,
             0,
             0,
@@ -165,11 +173,16 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
             Box::into_raw(state) as isize,
         );
 
-        // Move the window to the bottom-right corner of its monitor.
+        // Move the window to the bottom-right corner of its monitor, then show
+        // it without taking the focus away from whatever the user is doing.
         position_toast(window, screen_rect);
+        // The window is painted with GDI, so it needs the plain alpha mode;
+        // the fade then changes the alpha of the whole window.
+        let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+        let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
 
         // Fade out, then close.
-        SetTimer(Some(window), TIMER_FADE, TOAST_FADE_MS, None);
+        SetTimer(Some(window), TIMER_FADE, TOAST_FADE_STEP_MS, None);
 
         // Pump the messages of this thread until the window is destroyed.
         let mut message = MSG::default();
@@ -341,9 +354,27 @@ unsafe extern "system" fn toast_window_proc(
         }
         WM_TIMER => {
             if wparam.0 == TIMER_FADE {
-                // The toast has been visible long enough.
-                unsafe {
-                    let _ = DestroyWindow(window);
+                let pointer = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                    window,
+                    windows::Win32::UI::WindowsAndMessaging::GWL_USERDATA,
+                );
+                let elapsed = if pointer != 0 {
+                    let toast = unsafe { &*(pointer as *const Toast) };
+                    toast.shown_at.elapsed().as_millis() as u32
+                } else {
+                    TOAST_FADE_MS
+                };
+                if elapsed >= TOAST_FADE_MS {
+                    // The toast has been visible long enough.
+                    unsafe {
+                        let _ = DestroyWindow(window);
+                    }
+                } else {
+                    let alpha = (255 * (TOAST_FADE_MS - elapsed) / TOAST_FADE_MS) as u8;
+                    unsafe {
+                        let _ = SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA);
+                        let _ = InvalidateRect(Some(window), None, false);
+                    }
                 }
             }
             LRESULT(0)

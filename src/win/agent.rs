@@ -10,7 +10,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM
 use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
+};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
@@ -34,6 +36,8 @@ const WINDOW_TITLE: &str = "SnapAll";
 const TRAY_ICON_ID: u32 = 1;
 /// Message the shell sends to the tray icon owner.
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
+/// Message that asks the agent to re-register the global hotkeys.
+const WM_RELOAD_HOTKEYS: u32 = WM_APP + 2;
 /// Resource id of the embedded application icon.
 const ICON_RESOURCE_ID: usize = 101;
 
@@ -226,7 +230,7 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
         }
         // SAFETY: the message came from the queue.
         unsafe {
-            TranslateMessage(&message);
+            let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
         if STOP_REQUESTED.load(Ordering::SeqCst) {
@@ -272,6 +276,19 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND => {
             if let Some(command) = menu_command(wparam.0 & 0xFFFF) {
                 send_command(command);
+            }
+            LRESULT(0)
+        }
+        WM_RELOAD_HOTKEYS => {
+            // The settings were changed; take the new hotkeys and register
+            // them, replacing the old ones.
+            let settings = PENDING_HOTKEYS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(settings) = settings {
+                unregister_hotkeys(window);
+                register_hotkeys_with(window, &settings);
             }
             LRESULT(0)
         }
@@ -407,11 +424,52 @@ fn show_tray_menu(window: HWND) {
     }
 }
 
+/// Re-registers the global hotkeys after the settings changed.
+///
+/// The hotkeys belong to the agent's window, so the work has to happen on the
+/// agent's thread. This posts a message that asks the agent to do it.
+pub fn reload_hotkeys(settings: &Settings) -> Result<()> {
+    let thread_id = AGENT_THREAD_ID.load(Ordering::SeqCst);
+    if thread_id == 0 {
+        anyhow::bail!("the agent thread is not running");
+    }
+
+    // The settings are handed over through a static, because the window
+    // message can only carry a pointer-sized value.
+    {
+        let mut slot = PENDING_HOTKEYS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(settings.clone());
+    }
+
+    // SAFETY: posting a message to our own thread queue is safe.
+    let posted = unsafe {
+        PostThreadMessageW(
+            thread_id,
+            WM_RELOAD_HOTKEYS,
+            WPARAM(0),
+            LPARAM(0),
+        )
+    };
+    if posted.is_err() {
+        anyhow::bail!("the agent thread did not accept the hotkey reload");
+    }
+    Ok(())
+}
+
+/// The hotkeys that the agent should register next.
+static PENDING_HOTKEYS: Mutex<Option<Settings>> = Mutex::new(None);
+
 /// Registers the global hotkeys. A hotkey that is already owned by another
 /// application is reported but does not stop the app.
 fn register_hotkeys(window: HWND) {
     let settings = Settings::load();
+    register_hotkeys_with(window, &settings);
+}
 
+/// Registers the global hotkeys described by the given settings.
+fn register_hotkeys_with(window: HWND, settings: &Settings) {
     if settings.region_vk != 0 {
         // SAFETY: the window is valid and the id is unique.
         let result = unsafe {
@@ -447,6 +505,15 @@ fn register_hotkeys(window: HWND) {
                  owned by another application"
             );
         }
+    }
+}
+
+/// Releases the global hotkeys again.
+fn unregister_hotkeys(window: HWND) {
+    // SAFETY: the window is valid; unregistering an unknown id is harmless.
+    unsafe {
+        let _ = UnregisterHotKey(Some(window), HOTKEY_REGION);
+        let _ = UnregisterHotKey(Some(window), HOTKEY_ACTIVE_WINDOW);
     }
 }
 

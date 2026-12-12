@@ -1,8 +1,190 @@
-//! Application shell: owns the GPUI app, the tray/hotkey agent thread and the
-//! command dispatch that connects them.
+//! The application shell.
+//!
+//! The app is tray-resident: it starts without any window, keeps a hidden
+//! Win32 thread alive for the tray icon and the global hotkeys, and opens
+//! short-lived windows for the cropper, the settings dialog and the floating
+//! reference image.
 
-use anyhow::Result;
+use crate::capture::screen::capture_virtual_screen;
+use crate::capture::window::capture_window;
+use crate::pipeline::publish_image;
+use crate::win::agent::{AppCommand, AgentHandle};
+use crate::win::elevation;
+use crate::win::instance::acquire_single_instance;
+use crate::win::process::foreground_process_name;
+use crate::win::registry::Settings;
+use anyhow::{Context, Result};
+use gpui::{App, AsyncApp};
+use windows::Win32::Foundation::RECT;
 
+/// Starts the application.
+///
+/// Returns once the GPUI event loop has ended.
 pub fn run() -> Result<()> {
-    todo!()
+    // The mutex is created before anything else, so that a second instance
+    // exits immediately instead of racing the first one for the tray icon.
+    if !acquire_single_instance()? {
+        eprintln!("[snapall] another instance is already running");
+        return Ok(());
+    }
+
+    let settings = Settings::load();
+
+    // Elevating is the default: capturing other processes' windows and
+    // writing into protected directories both need it. The elevation is
+    // requested by starting an elevated copy of this executable; that copy
+    // finds the mutex free (the first instance exits right after) and takes
+    // over.
+    if settings.elevate && !elevation::is_elevated() {
+        match elevation::relaunch_elevated() {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // The user declined the UAC prompt. Carry on unelevated
+                // rather than not starting at all.
+                eprintln!("[snapall] warning: could not start an elevated copy: {error}");
+            }
+        }
+    }
+
+    let (sender, receiver) = async_channel::unbounded::<AppCommand>();
+
+    // The agent thread owns the tray icon and the hotkeys. It has to outlive
+    // the GPUI app, so the handle is kept in a global slot.
+    let agent = crate::win::agent::spawn(sender).context("could not start the tray agent")?;
+    AGENT_HANDLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .replace(agent);
+
+    gpui_platform::application()
+        .with_quit_mode(gpui::QuitMode::Explicit)
+        .run(move |cx: &mut App| {
+            // The commands arrive on the agent thread; hop them onto the GPUI
+            // thread so that the windows are opened there.
+            let receiver = receiver.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                while let Ok(command) = receiver.recv().await {
+                    let _ = cx.update(|cx| dispatch(command, cx));
+                }
+            })
+            .detach();
+        });
+
+    Ok(())
+}
+
+/// The running tray agent. Stored globally so that it is dropped (and the
+/// tray icon removed) when the app shuts down.
+static AGENT_HANDLE: std::sync::Mutex<Option<AgentHandle>> = std::sync::Mutex::new(None);
+
+/// Runs a command that the user triggered through the tray menu or a hotkey.
+fn dispatch(command: AppCommand, cx: &mut App) {
+    match command {
+        AppCommand::Region => capture_region(cx),
+        AppCommand::ActiveWindow => capture_active_window(cx),
+        AppCommand::FullScreen => capture_full_screen(cx),
+        AppCommand::Settings => open_settings(),
+        AppCommand::Quit => quit(cx),
+    }
+}
+
+/// Captures the whole screen and opens the cropper on top of it.
+fn capture_region(cx: &mut App) {
+    let process_name = foreground_process_name().unwrap_or_else(|| "unknown".to_string());
+
+    let capture = match capture_virtual_screen() {
+        Ok(capture) => capture,
+        Err(error) => {
+            eprintln!("[snapall] the screen could not be captured: {error}");
+            return;
+        }
+    };
+
+    crate::ui::cropper::open(cx, capture, process_name);
+}
+
+/// Captures the window that currently has the focus and saves it right away.
+fn capture_active_window(cx: &mut App) {
+    let Some(hwnd) = crate::win::process::foreground_window() else {
+        eprintln!("[snapall] there is no active window to capture");
+        return;
+    };
+    let process_name = foreground_process_name().unwrap_or_else(|| "unknown".to_string());
+
+    let capture = match capture_window(hwnd) {
+        Ok(capture) => capture,
+        Err(error) => {
+            eprintln!("[snapall] the active window could not be captured: {error}");
+            return;
+        }
+    };
+
+    save_capture(&capture.image, &process_name);
+    let _ = cx;
+}
+
+/// Captures the whole screen and saves it right away.
+fn capture_full_screen(cx: &mut App) {
+    let process_name = foreground_process_name().unwrap_or_else(|| "unknown".to_string());
+
+    let capture = match capture_virtual_screen() {
+        Ok(capture) => capture,
+        Err(error) => {
+            eprintln!("[snapall] the screen could not be captured: {error}");
+            return;
+        }
+    };
+
+    save_capture(&capture.image, &process_name);
+    let _ = cx;
+}
+
+/// Writes a finished screenshot to disk and publishes it.
+fn save_capture(image: &crate::image::BgraImage, process_name: &str) {
+    let settings = Settings::load();
+
+    // The toast is placed on the monitor the capture came from.
+    let screen_rect = RECT {
+        left: 0,
+        top: 0,
+        right: image.width as i32,
+        bottom: image.height as i32,
+    };
+
+    match publish_image(image, process_name, &settings, screen_rect) {
+        Ok(path) => {
+            eprintln!("[snapall] saved {}", path.display());
+        }
+        Err(error) => {
+            eprintln!("[snapall] the screenshot could not be saved: {error}");
+        }
+    }
+}
+
+/// Opens the settings dialog.
+fn open_settings() {
+    // The dialog runs on its own thread and blocks until it is closed.
+    let Some(settings) = crate::ui::settings::show() else {
+        // The user cancelled the dialog.
+        return;
+    };
+
+    // The hotkeys may have changed, so the agent has to register them again.
+    if let Err(error) = crate::win::agent::reload_hotkeys(&settings) {
+        eprintln!("[snapall] warning: the hotkeys could not be re-registered: {error}");
+    }
+}
+
+/// Quits the app.
+fn quit(cx: &mut App) {
+    // Stopping the agent removes the tray icon.
+    let agent = AGENT_HANDLE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take();
+    if let Some(mut agent) = agent {
+        agent.stop();
+    }
+
+    cx.quit();
 }

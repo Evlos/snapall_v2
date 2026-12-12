@@ -2,6 +2,7 @@ mod app;
 mod capture;
 mod image;
 mod marks;
+mod pipeline;
 mod save;
 mod ui;
 mod win;

@@ -40,16 +40,6 @@ impl BgraImage {
         self.width == 0 || self.height == 0
     }
 
-    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y as usize) * self.width as usize + x as usize) * 4;
-        [self.data[i], self.data[i + 1], self.data[i + 2], self.data[i + 3]]
-    }
-
-    pub fn set_pixel(&mut self, x: u32, y: u32, bgra: [u8; 4]) {
-        let i = ((y as usize) * self.width as usize + x as usize) * 4;
-        self.data[i..i + 4].copy_from_slice(&bgra);
-    }
-
     /// Crop a sub-rectangle. The rectangle is clipped to the image bounds.
     pub fn crop(&self, x: i32, y: i32, width: u32, height: u32) -> Option<BgraImage> {
         let x0 = x.max(0) as u32;

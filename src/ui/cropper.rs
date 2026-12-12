@@ -315,14 +315,15 @@ impl Cropper {
 
     /// Pushes the current state onto the undo history.
     fn push_history(&mut self) {
-        // Everything after the current position is dropped, the same way the
-        // original's history does.
-        self.history.truncate(self.history_index);
+        // The history holds the states; `history_index` points at the current
+        // one. Everything after it is dropped, the same way the original's
+        // history does.
+        self.history.truncate(self.history_index + 1);
         self.history.push(Snapshot {
             region: self.region,
             marks: self.marks.clone(),
         });
-        self.history_index = self.history.len();
+        self.history_index = self.history.len() - 1;
     }
 
     fn can_undo(&self) -> bool {
@@ -330,7 +331,7 @@ impl Cropper {
     }
 
     fn can_redo(&self) -> bool {
-        self.history_index < self.history.len()
+        self.history_index + 1 < self.history.len()
     }
 
     /// Restores the state at `index` in the undo history.
@@ -346,7 +347,7 @@ impl Cropper {
     fn undo(&mut self) {
         if self.can_undo() {
             self.restore(self.history_index - 1);
-        }
+            }
     }
 
     fn redo(&mut self) {
@@ -735,8 +736,8 @@ impl Cropper {
                     if (preview.a.0 - preview.b.0).abs() >= 1.0
                         || (preview.a.1 - preview.b.1).abs() >= 1.0
                     {
-                        self.push_history();
                         self.marks.push(preview);
+                        self.push_history();
                     }
                 }
             }
@@ -782,12 +783,13 @@ impl Cropper {
         match key.key.as_str() {
             "escape" => {
                 // The first escape cancels the current selection, the second
-                // one closes the cropper.
+                // one closes the cropper. The annotations are kept: they are
+                // in absolute screen coordinates, and cancelling the
+                // selection is a step that can be undone.
                 if self.region.is_some() {
-                    self.push_history();
                     self.region = None;
-                    self.marks.clear();
                     self.tool = Tool::Select;
+                    self.push_history();
                 } else {
                     window.remove_window();
                 }
@@ -852,30 +854,36 @@ impl Render for Cropper {
             .on_mouse_down(MouseButton::Left, {
                 let entity = entity.clone();
                 move |event, window, cx| {
-                    entity.update(cx, |this, _cx| {
+                    entity.update(cx, |this, cx| {
                         this.on_mouse_down(event.position, window);
+                        cx.notify();
                     });
                 }
             })
             .on_mouse_move({
                 let entity = entity.clone();
                 move |event, window, cx| {
-                    entity.update(cx, |this, _cx| {
+                    entity.update(cx, |this, cx| {
                         this.on_mouse_move(event.position, window);
+                        cx.notify();
                     });
                 }
             })
             .on_mouse_up(MouseButton::Left, {
                 let entity = entity.clone();
                 move |_event, _window, cx| {
-                    entity.update(cx, |this, _cx| this.on_mouse_up());
+                    entity.update(cx, |this, cx| {
+                        this.on_mouse_up();
+                        cx.notify();
+                    });
                 }
             })
             .on_key_down({
                 let entity = entity.clone();
                 move |event, window, cx| {
-                    entity.update(cx, |this, _cx| {
+                    entity.update(cx, |this, cx| {
                         this.on_key_down(&event.keystroke, window);
+                        cx.notify();
                     });
                 }
             })

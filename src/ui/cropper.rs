@@ -30,7 +30,7 @@ use gpui::{
 use std::sync::Arc;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOPMOST,
+    GetClientRect, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOPMOST,
     SWP_FRAMECHANGED, SWP_SHOWWINDOW, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
 };
 
@@ -209,6 +209,10 @@ pub struct Cropper {
     /// The number of frames rendered so far; the window is positioned on the
     /// first one.
     frame: u32,
+    /// Whether the window has been moved onto the captured screen and now
+    /// covers it exactly. Until then the mouse coordinates cannot be mapped
+    /// onto the capture.
+    ready: bool,
 }
 
 /// Opens the cropper over the given capture.
@@ -218,6 +222,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         image::Frame::new(to_gpu_image(&capture.image)),
         1,
     )));
+
 
     let cropper = Cropper {
         capture: Arc::new(capture),
@@ -243,6 +248,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         hover: None,
         focus: cx.focus_handle(),
         frame: 0,
+        ready: false,
     };
 
     cx.open_window(
@@ -595,6 +601,9 @@ impl Cropper {
 
     /// Handles a mouse press.
     fn on_mouse_down(&mut self, position: Point<Pixels>, window: &mut Window) {
+        if !self.ready {
+            return;
+        }
         let point = self.device_point(window, position);
 
         // The resize handles take priority over the toolbar buttons, because
@@ -676,6 +685,9 @@ impl Cropper {
 
     /// Handles the mouse being moved.
     fn on_mouse_move(&mut self, position: Point<Pixels>, window: &mut Window) {
+        if !self.ready {
+            return;
+        }
         let point = self.device_point(window, position);
 
         self.hover = self.hit_button(point);
@@ -763,6 +775,9 @@ impl Cropper {
 
     /// Handles a key press.
     fn on_key_down(&mut self, key: &gpui::Keystroke, window: &mut Window) {
+        if !self.ready {
+            return;
+        }
         let control = key.modifiers.control;
         match key.key.as_str() {
             "escape" => {
@@ -796,6 +811,18 @@ impl Render for Cropper {
             self.focus.focus(window, cx);
         }
 
+        // The window only covers the capture exactly once it has been moved
+        // there and the platform has resized it, which happens after the
+        // first frame.
+        let viewport = window.viewport_size();
+        let scale = self.pixels_per_logical(window);
+        let covers_capture = (f32::from(viewport.width) * scale
+            - self.capture_size().0 as f32)
+        .abs()
+            < 1.0
+            && (f32::from(viewport.height) * scale - self.capture_size().1 as f32).abs() < 1.0;
+        self.ready = covers_capture;
+
         let texture = self.texture.clone();
         let focus = self.focus.clone();
         let entity = cx.entity();
@@ -809,16 +836,18 @@ impl Render for Cropper {
         let show_handles = tool == Tool::Select
             && region.is_some()
             && self.drag.mode == DragMode::None;
-        let scale = self.pixels_per_logical(window);
         let hint = if region.is_some() {
             "拖动裁剪框四角改大小 · 拖动框内移动 · 工具栏跟着框走 · Ctrl+Z 撤销 · 双击裁剪框保存"
         } else {
             "拖动鼠标框选区域 · 双击裁剪框保存 · 工具栏可标注 · Ctrl+Z 撤销"
         };
 
+        // The image and the overlay canvas have to cover the same area, so
+        // both are positioned absolutely inside the root element.
         div()
             .id("snapall-cropper")
             .size_full()
+            .relative()
             .track_focus(&focus)
             .on_mouse_down(MouseButton::Left, {
                 let entity = entity.clone();
@@ -851,25 +880,30 @@ impl Render for Cropper {
                 }
             })
             .child(
-                gpui::img(gpui::ImageSource::Render(texture))
+                gpui::img(gpui::ImageSource::Render(texture.clone()))
                     .object_fit(gpui::ObjectFit::Fill)
+                    .absolute()
                     .size_full(),
             )
-            .child(gpui::canvas(
-                |_bounds, _window, _cx| (),
-                move |_bounds, _v, window, _cx| {
-                    paint_scene(
-                        window,
-                        region,
-                        &marks,
-                        preview,
-                        toolbar,
-                        show_handles,
-                        hover,
-                        scale,
-                    );
-                },
-            ))
+            .child(
+                gpui::canvas(
+                    |_bounds, _window, _cx| (),
+                    move |_bounds, _v, window, _cx| {
+                        paint_scene(
+                            window,
+                            region,
+                            &marks,
+                            preview,
+                            toolbar,
+                            show_handles,
+                            hover,
+                            scale,
+                        );
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
             .child(
                 div()
                     .absolute()
@@ -914,6 +948,11 @@ impl Cropper {
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             let _ = SetForegroundWindow(HWND(hwnd as *mut core::ffi::c_void));
+        }
+
+        let mut client = RECT::default();
+        unsafe {
+            let _ = GetClientRect(HWND(hwnd as *mut core::ffi::c_void), &mut client);
         }
     }
 }
@@ -1008,6 +1047,13 @@ fn paint_scene(
         });
     }
 
+    // The annotations.
+    for mark in marks.iter().chain(preview.iter()) {
+        paint_mark(window, mark, scale);
+    }
+    // The toolbar.
+    paint_toolbar(window, toolbar, hover, scale);
+
     // The selection frame.
     if let Some(region) = region {
         if !region.is_empty() {
@@ -1075,13 +1121,7 @@ fn paint_scene(
         }
     }
 
-    // The annotations.
-    for mark in marks.iter().chain(preview.iter()) {
-        paint_mark(window, mark, scale);
-    }
 
-    // The toolbar.
-    paint_toolbar(window, toolbar, hover, scale);
 }
 
 /// Draws a one-pixel outline just outside `region`.
@@ -1208,7 +1248,7 @@ fn paint_toolbar(
             ),
         },
         corner_radii: Corners::all(px(0.0)),
-        background: gpui::rgba(0x585860).into(),
+        background: gpui::rgba(0x585860fe).into(),
         border_widths: Edges::all(px(0.0)),
         border_color: gpui::rgba(0x00000000).into(),
         border_style: gpui::BorderStyle::Solid,
@@ -1222,7 +1262,7 @@ fn paint_toolbar(
             ),
         },
         corner_radii: Corners::all(px(0.0)),
-        background: gpui::rgba(0x26262a).into(),
+        background: gpui::rgba(0x26262afe).into(),
         border_widths: Edges::all(px(0.0)),
         border_color: gpui::rgba(0x00000000).into(),
         border_style: gpui::BorderStyle::Solid,
@@ -1240,7 +1280,7 @@ fn paint_toolbar(
             window.paint_quad(gpui::PaintQuad {
                 bounds,
                 corner_radii: Corners::all(px(0.0)),
-                background: gpui::rgba(0x484852).into(),
+                background: gpui::rgba(0x484852fe).into(),
                 border_widths: Edges::all(px(0.0)),
                 border_color: gpui::rgba(0x00000000).into(),
                 border_style: gpui::BorderStyle::Solid,
@@ -1413,9 +1453,9 @@ fn rotate(vx: f32, vy: f32, angle: f32) -> (f32, f32) {
 }
 
 /// Converts a Win32 `COLORREF` (0x00BBGGRR) to a GPUI colour.
-fn colorref_to_rgba(colorref: u32) -> gpui::Hsla {
-    let r = (colorref & 0xFF) as f32 / 255.0;
-    let g = ((colorref >> 8) & 0xFF) as f32 / 255.0;
-    let b = ((colorref >> 16) & 0xFF) as f32 / 255.0;
-    gpui::hsla(r, g, b, 1.0)
+fn colorref_to_rgba(colorref: u32) -> gpui::Rgba {
+    let r = (colorref & 0xFF) as u32;
+    let g = ((colorref >> 8) & 0xFF) as u32;
+    let b = ((colorref >> 16) & 0xFF) as u32;
+    gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0xFF)
 }

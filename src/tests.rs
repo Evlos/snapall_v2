@@ -1,0 +1,257 @@
+//! End-to-end tests of the capture, save and clipboard pipeline.
+
+use crate::capture::screen::capture_virtual_screen;
+use crate::image::BgraImage;
+use crate::marks::{Mark, MarkKind};
+use crate::pipeline::{publish_image, render_region};
+use crate::win::clipboard::copy_bgra_to_clipboard;
+use crate::win::registry::Settings;
+use std::sync::Mutex;
+
+use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Ole::CF_DIB;
+
+/// The clipboard is a global resource, so the tests that use it have to run
+/// one after the other.
+static CLIPBOARD: Mutex<()> = Mutex::new(());
+
+/// Reads the `CF_DIB` image that is currently on the clipboard.
+///
+/// Returns the header fields and the raw pixel bytes.
+fn read_clipboard_dib() -> Option<(i32, i32, Vec<u8>)> {
+    // Another application may hold the clipboard, so the open is retried.
+    let mut opened = false;
+    for _ in 0..12 {
+        // SAFETY: the clipboard is opened and closed around the read.
+        unsafe {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    if !opened {
+        return None;
+    }
+
+    // SAFETY: the clipboard is opened and closed around the read.
+    unsafe {
+
+        let handle = GetClipboardData(CF_DIB.0 as u32).ok()?;
+        let global = HGLOBAL(handle.0);
+        let pointer = GlobalLock(global);
+        if pointer.is_null() {
+            let _ = CloseClipboard();
+            return None;
+        }
+
+        let header = std::slice::from_raw_parts(pointer as *const u8, 40);
+        let width = i32::from_le_bytes(header[4..8].try_into().unwrap());
+        let height = i32::from_le_bytes(header[8..12].try_into().unwrap());
+        let bit_count = u16::from_le_bytes(header[14..16].try_into().unwrap());
+        let compression = u32::from_le_bytes(header[16..20].try_into().unwrap());
+
+        let pixel_bytes = (width.unsigned_abs() as usize) * (height.unsigned_abs() as usize) * 4;
+        // The pixels start right behind the header.
+        let pixels = std::slice::from_raw_parts(pointer as *const u8, 40 + pixel_bytes)
+            [40..]
+            .to_vec();
+
+        let _ = GlobalUnlock(global);
+        let _ = CloseClipboard();
+
+        // The header has to describe an uncompressed 32-bit bottom-up bitmap.
+        assert_eq!(bit_count, 32, "CF_DIB must be 32 bits per pixel");
+        assert_eq!(compression, 0, "CF_DIB must be uncompressed");
+
+        Some((width, height, pixels))
+    }
+}
+
+/// A small image with a known pattern.
+fn test_image() -> BgraImage {
+    let width = 64u32;
+    let height = 48u32;
+    let mut image = BgraImage::new(width, height);
+    for y in 0..height {
+        for x in 0..width {
+            // BGRA: a red/green gradient with an opaque alpha.
+            image.set_pixel(x, y, [(x * 4) as u8, (y * 5) as u8, 0x20, 0xFF]);
+        }
+    }
+    image
+}
+
+#[test]
+fn clipboard_round_trip_keeps_the_pixels() {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let image = test_image();
+
+    copy_bgra_to_clipboard(&image).expect("the image could not be copied");
+
+    let (width, height, pixels) = read_clipboard_dib().expect("the clipboard holds no CF_DIB");
+    assert_eq!(width, image.width as i32);
+    assert_eq!(height, image.height as i32);
+
+    // The DIB is bottom-up, so the last row of the DIB is the first row of
+    // the image.
+    let stride = image.width as usize * 4;
+    for y in 0..image.height as usize {
+        let source = &image.data[y * stride..(y + 1) * stride];
+        let target = &pixels[(image.height as usize - 1 - y) * stride..][..stride];
+
+        // The colours have to match exactly.
+        for x in 0..image.width as usize {
+            assert_eq!(
+                &source[x * 4..x * 4 + 3],
+                &target[x * 4..x * 4 + 3],
+                "row {y}, column {x} differs"
+            );
+        }
+    }
+
+    // The alpha byte has to be zero, otherwise the image would show up
+    // transparent in other applications.
+    assert!(
+        pixels.chunks_exact(4).all(|pixel| pixel[3] == 0),
+        "the alpha byte must be zero"
+    );
+}
+
+#[test]
+fn the_capture_has_an_opaque_alpha_channel() {
+    let capture = capture_virtual_screen().expect("the screen could not be captured");
+    assert!(
+        capture
+            .image
+            .data
+            .chunks_exact(4)
+            .all(|pixel| pixel[3] == 0xFF),
+        "every captured pixel has to be opaque"
+    );
+}
+
+#[test]
+fn rendering_a_region_crops_the_capture() {
+    let capture = capture_virtual_screen().expect("the screen could not be captured");
+    assert!(capture.image.width > 0 && capture.image.height > 0);
+
+    let region = windows::Win32::Foundation::RECT {
+        left: 10,
+        top: 20,
+        right: 110,
+        bottom: 70,
+    };
+    let rendered = render_region(&capture, region, &[]).expect("the region could not be rendered");
+
+    assert_eq!(rendered.width, 100);
+    assert_eq!(rendered.height, 50);
+
+    // The rendered pixels have to be the very same pixels the capture holds.
+    let source = capture
+        .image
+        .crop(10, 20, 100, 50)
+        .expect("the region lies inside the capture");
+    assert_eq!(rendered.data, source.data);
+}
+
+#[test]
+fn rendering_a_region_draws_the_marks() {
+    let capture = capture_virtual_screen().expect("the screen could not be captured");
+    let region = windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: 200,
+        bottom: 200,
+    };
+
+    let plain = render_region(&capture, region, &[]).expect("the region could not be rendered");
+    let marked = render_region(
+        &capture,
+        region,
+        &[Mark {
+            kind: MarkKind::Rect,
+            a: (20.0, 20.0),
+            b: (180.0, 180.0),
+            color: 0x0000_00FF,
+        }],
+    )
+    .expect("the region could not be rendered");
+
+    assert_eq!(plain.width, marked.width);
+    assert_eq!(plain.height, marked.height);
+    assert_ne!(
+        plain.data, marked.data,
+        "the annotation must change the rendered image"
+    );
+}
+
+#[test]
+fn saving_writes_a_jpeg_into_the_save_directory() {
+    let image = test_image();
+    let settings = Settings::load();
+
+    // A directory of its own, so that the test does not touch the user's
+    // screenshots.
+    let directory = std::env::temp_dir().join("snapall-v2-save-test");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("the test directory could not be created");
+
+    let path = crate::save::save_jpeg(
+        &directory,
+        &crate::save::timestamp_name(),
+        &image,
+        settings.jpeg_quality,
+    )
+    .expect("the image could not be saved");
+
+    assert!(path.exists(), "the screenshot was not written");
+    assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+
+    let written = std::fs::read(&path).expect("the screenshot could not be read");
+    let decoded = image::load_from_memory(&written).expect("the screenshot is not a valid image");
+    assert_eq!(decoded.width(), image.width);
+    assert_eq!(decoded.height(), image.height);
+
+    let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn publishing_copies_the_image_to_the_clipboard() {
+    let _guard = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    let image = test_image();
+    let settings = Settings::load();
+
+    // Clear the clipboard first, so that a leftover image cannot make the
+    // test pass by accident.
+    copy_bgra_to_clipboard(&BgraImage::new(1, 1)).expect("the clipboard could not be cleared");
+
+    let directory = std::env::temp_dir().join("snapall-v2-publish-test");
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("the test directory could not be created");
+
+    let mut settings = settings.clone();
+    settings.save_root = directory.to_string_lossy().to_string();
+    settings.auto_copy_on_save = true;
+
+    let screen_rect = windows::Win32::Foundation::RECT {
+        left: 0,
+        top: 0,
+        right: image.width as i32,
+        bottom: image.height as i32,
+    };
+
+    let path = publish_image(&image, "testprocess", &settings, screen_rect)
+        .expect("the image could not be published");
+
+    assert!(path.exists(), "the screenshot was not written");
+
+    let (width, height, _) = read_clipboard_dib().expect("the clipboard holds no CF_DIB");
+    assert_eq!(width, image.width as i32);
+    assert_eq!(height, image.height as i32);
+
+    let _ = std::fs::remove_dir_all(&directory);
+}

@@ -10,40 +10,49 @@ use crate::capture::window::capture_window;
 use crate::pipeline::publish_image;
 use crate::win::agent::{AppCommand, AgentHandle};
 use crate::win::elevation;
-use crate::win::instance::acquire_single_instance;
+use crate::win::instance::{
+    acquire_single_instance, acquire_single_instance_waiting, release_single_instance,
+};
 use crate::win::process::foreground_process_name;
 use crate::win::registry::Settings;
 use anyhow::{Context, Result};
 use gpui::{App, AsyncApp};
+use std::time::Duration;
 use windows::Win32::Foundation::RECT;
 
 /// Starts the application.
 ///
 /// Returns once the GPUI event loop has ended.
 pub fn run() -> Result<()> {
-    // The mutex is created before anything else, so that a second instance
-    // exits immediately instead of racing the first one for the tray icon.
-    if !acquire_single_instance()? {
-        eprintln!("[snapall] another instance is already running");
-        return Ok(());
-    }
-
     let settings = Settings::load();
 
     // Elevating is the default: capturing other processes' windows and
     // writing into protected directories both need it. The elevation is
-    // requested by starting an elevated copy of this executable; that copy
-    // finds the mutex free (the first instance exits right after) and takes
-    // over.
+    // requested by starting an elevated copy of this executable. That copy
+    // waits for this instance to hand over the single-instance mutex.
     if settings.elevate && !elevation::is_elevated() {
+        // The mutex is taken first, so that a second launch does not start a
+        // second elevated copy.
+        if !acquire_single_instance()? {
+            eprintln!("[snapall] another instance is already running");
+            return Ok(());
+        }
+
         match elevation::relaunch_elevated() {
-            Ok(()) => return Ok(()),
+            Ok(()) => {
+                // The elevated copy takes over; this instance steps aside.
+                release_single_instance();
+                return Ok(());
+            }
             Err(error) => {
                 // The user declined the UAC prompt. Carry on unelevated
                 // rather than not starting at all.
                 eprintln!("[snapall] warning: could not start an elevated copy: {error}");
             }
         }
+    } else if !acquire_single_instance_waiting(Duration::from_secs(5))? {
+        eprintln!("[snapall] another instance is already running");
+        return Ok(());
     }
 
     let (sender, receiver) = async_channel::unbounded::<AppCommand>();
@@ -64,7 +73,8 @@ pub fn run() -> Result<()> {
             let receiver = receiver.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Ok(command) = receiver.recv().await {
-                    let _ = cx.update(|cx| dispatch(command, cx));
+                    eprintln!("[snapall] received {command:?}");
+                    cx.update(|cx| dispatch(command, cx));
                 }
             })
             .detach();
@@ -79,6 +89,7 @@ static AGENT_HANDLE: std::sync::Mutex<Option<AgentHandle>> = std::sync::Mutex::n
 
 /// Runs a command that the user triggered through the tray menu or a hotkey.
 fn dispatch(command: AppCommand, cx: &mut App) {
+    eprintln!("[snapall] command {command:?}");
     match command {
         AppCommand::Region => capture_region(cx),
         AppCommand::ActiveWindow => capture_active_window(cx),

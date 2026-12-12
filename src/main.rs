@@ -4,6 +4,8 @@ mod image;
 mod marks;
 mod pipeline;
 mod save;
+#[cfg(test)]
+mod tests;
 mod ui;
 mod win;
 

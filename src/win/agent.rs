@@ -266,6 +266,7 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_HOTKEY => {
+            eprintln!("[snapall] hotkey {}", wparam.0);
             match wparam.0 as i32 {
                 HOTKEY_REGION => send_command(AppCommand::Region),
                 HOTKEY_ACTIVE_WINDOW => send_command(AppCommand::ActiveWindow),

@@ -23,7 +23,6 @@ pub const MOD_ALT: u32 = 0x0001;
 pub const MOD_CONTROL: u32 = 0x0002;
 pub const MOD_SHIFT: u32 = 0x0004;
 pub const MOD_WIN: u32 = 0x0008;
-pub const MOD_NOREPEAT: u32 = 0x4000;
 
 pub const VK_SNAPSHOT: u32 = 0x2C;
 
@@ -258,7 +257,7 @@ fn write_value(name: &str, value_type: REG_VALUE_TYPE, data: &[u8]) -> Result<()
         RegSetValueExW(key, PCWSTR(value_name.as_ptr()), None, value_type, Some(data))
     };
     // SAFETY: closing the key we just opened.
-    unsafe { RegCloseKey(key) };
+    let _ = unsafe { RegCloseKey(key) };
 
     if result != ERROR_SUCCESS {
         return Err(anyhow!(

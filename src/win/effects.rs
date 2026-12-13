@@ -379,7 +379,7 @@ fn draw_toast(window: HWND, image: &BgraImage) {
         }
 
         let memory_dc = CreateCompatibleDC(Some(window_dc));
-        let mut info = BITMAPINFO {
+        let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: image.width as i32,
@@ -396,7 +396,7 @@ fn draw_toast(window: HWND, image: &BgraImage) {
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
         let bitmap = CreateDIBSection(
             Some(memory_dc),
-            &mut info,
+            &info,
             DIB_RGB_COLORS,
             &mut bits,
             None,

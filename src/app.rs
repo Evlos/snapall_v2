@@ -255,7 +255,7 @@ fn open_settings(cx: &mut App) {
             return;
         };
 
-        let _ = cx.update(|_| {
+        cx.update(|_| {
             // The hotkeys may have changed, so the agent has to register them
             // again.
             if let Err(error) = crate::win::agent::reload_hotkeys(&settings) {

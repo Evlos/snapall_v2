@@ -1891,7 +1891,7 @@ impl Cropper {
         let Some(hwnd) = window_handle(window) else {
             return;
         };
-        CROP_WINDOW.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
+        CROP_WINDOW.store(hwnd, std::sync::atomic::Ordering::SeqCst);
 
         let (left, top, width, height) = crate::capture::screen::virtual_screen_rect();
 
@@ -1929,7 +1929,7 @@ fn window_handle(window: &Window) -> Option<isize> {
     // handle, so the trait method is called explicitly here.
     let handle = HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
-        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as isize),
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
         _ => None,
     }
 }
@@ -2397,7 +2397,7 @@ fn paint_button_icon(
                 corner_radii: Corners::all(px(0.0)),
                 background: gpui::rgba(0x00000000).into(),
                 border_widths: Edges::all(px(2.0 / scale)),
-                border_color: color.into(),
+                border_color: color,
                 border_style: gpui::BorderStyle::Solid,
             });
         }
@@ -2440,7 +2440,7 @@ fn paint_button_icon(
                 corner_radii: Corners::all(px(0.0)),
                 background: gpui::rgba(0x00000000).into(),
                 border_widths: Edges::all(px(2.0 / scale)),
-                border_color: color.into(),
+                border_color: color,
                 border_style: gpui::BorderStyle::Solid,
             });
         }
@@ -2458,7 +2458,7 @@ fn paint_button_icon(
                     corner_radii: Corners::all(px(0.0)),
                     background: gpui::rgba(0x00000000).into(),
                     border_widths: Edges::all(px(2.0 / scale)),
-                    border_color: color.into(),
+                    border_color: color,
                     border_style: gpui::BorderStyle::Solid,
                 });
             }
@@ -2490,8 +2490,8 @@ fn paint_button_icon(
 
 /// Converts a Win32 `COLORREF` (0x00BBGGRR) to a GPUI colour.
 fn colorref_to_rgba(colorref: u32) -> gpui::Rgba {
-    let r = (colorref & 0xFF) as u32;
-    let g = ((colorref >> 8) & 0xFF) as u32;
-    let b = ((colorref >> 16) & 0xFF) as u32;
+    let r = colorref & 0xFF;
+    let g = (colorref >> 8) & 0xFF;
+    let b = (colorref >> 16) & 0xFF;
     gpui::rgba((r << 24) | (g << 16) | (b << 8) | 0xFF)
 }

@@ -103,8 +103,7 @@ fn run(sender: async_channel::Sender<Option<Settings>>) -> Result<()> {
     // SAFETY: the thread is not initialised yet.
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
 
-    let result = unsafe { run_inner(sender) };
-    result
+    unsafe { run_inner(sender) }
 }
 
 /// The actual window creation and message loop.

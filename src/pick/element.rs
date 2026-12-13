@@ -106,7 +106,7 @@ unsafe fn walk(
     };
 
     loop {
-        if let Some(rect) = child.CurrentBoundingRectangle().ok() {
+        if let Ok(rect) = child.CurrentBoundingRectangle() {
             let clipped = clip_to(rect, host);
             if super::window::contains(clipped, point) {
                 if let Some(info) = describe(&child, clipped) {

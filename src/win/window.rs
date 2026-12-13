@@ -39,6 +39,11 @@ fn process_id(hwnd: HWND) -> Option<u32> {
     }
 }
 
+/// The handle of a window, from its raw value.
+pub fn to_handle(hwnd: isize) -> HWND {
+    HWND(hwnd as *mut c_void)
+}
+
 /// Whether the window belongs to this process.
 pub fn is_own_process(hwnd: HWND) -> bool {
     match process_id(hwnd) {

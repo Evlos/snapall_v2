@@ -170,6 +170,16 @@ fn element_worker(
     state: Arc<ElementState>,
     generation: u64,
 ) {
+    // UI Automation needs COM, and every thread has to initialise it for
+    // itself.
+    // SAFETY: the thread is not initialised yet.
+    let _ = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+    };
+
     while !stop.load(Ordering::SeqCst) {
         let mut request = match requests.recv_blocking() {
             Ok(request) => request,

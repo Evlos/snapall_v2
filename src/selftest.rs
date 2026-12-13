@@ -28,6 +28,8 @@ pub enum Mode {
     Window,
     /// The cropper with an example selection, for the eye.
     Overlay,
+    /// What is under the mouse right now.
+    Pick,
 }
 
 /// The mode the app was started with, if it was a self test.
@@ -50,6 +52,7 @@ pub fn mode_from_args<I: Iterator<Item = String>>(args: I) -> Option<Mode> {
             "--selftest-effects" => Some(Mode::Effects),
             "--selftest-cropper" => Some(Mode::Cropper),
             "--selftest-window" => Some(Mode::Window),
+            "--selftest-pick" => Some(Mode::Pick),
             "--overlaytest" => {
                 // The duration is optional.
                 if let Some(duration) = args.peek() {
@@ -148,7 +151,116 @@ pub fn run(mode: Mode) -> i32 {
         // The overlay mode needs the window of the app, so it is started by
         // the app itself.
         Mode::Overlay => 0,
+        Mode::Pick => pick(),
     }
+}
+
+/// What is under the mouse right now.
+///
+/// The recognition is asynchronous and happens in the background, so this
+/// prints what the picker finds at the position of the mouse.
+fn pick() -> i32 {
+    let mut report = Report::new();
+
+    // The picker needs COM.
+    // SAFETY: the thread is not initialised yet.
+    let _ = unsafe {
+        windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        )
+    };
+
+    let mut cursor = windows::Win32::Foundation::POINT::default();
+    // SAFETY: the point is a valid out-parameter.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut cursor);
+    }
+    let point = (cursor.x, cursor.y);
+    println!("INFO the mouse is at {x},{y}", x = point.0, y = point.1);
+
+    let window = crate::pick::window::pick_window(point);
+    match &window {
+        Some(info) => println!(
+            "INFO window hwnd={} rect={:?} title={:?}",
+            info.hwnd, info.rect, info.title
+        ),
+        None => println!("INFO no window under the mouse"),
+    }
+    report.check("a-window-is-found", window.is_some());
+
+    let element = match &window {
+        Some(info) => crate::pick::element::pick_element(info.hwnd, point, info.rect),
+        None => None,
+    };
+    match &element {
+        Some(info) => println!(
+            "INFO element hwnd={} rect={:?} name={:?} kind={:?}",
+            info.hwnd, info.rect, info.name, info.kind
+        ),
+        None => println!("INFO no element under the mouse"),
+    }
+
+    // The window of the application in front is used as well: a game has no
+    // elements at all, so the mouse may be over a window that cannot have
+    // any.
+    // SAFETY: the window comes from the window manager.
+    let foreground = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let foreground = crate::win::window::to_handle(foreground.0 as isize);
+    if !crate::win::window::is_own_process(foreground) {
+        if let Some(rect) = crate::win::window::window_bounds(foreground) {
+            let centre = (
+                (rect.left + rect.right) / 2,
+                (rect.top + rect.bottom) / 2,
+            );
+            let element = crate::pick::element::pick_element(foreground.0 as isize, centre, rect);
+            match &element {
+                Some(info) => println!(
+                    "INFO element of the foreground window rect={:?} name={:?} kind={:?}",
+                    info.rect, info.name, info.kind
+                ),
+                None => println!("INFO the foreground window has no element"),
+            }
+            println!(
+                "INFO the foreground window has {} element",
+                if element.is_some() { "an" } else { "no" }
+            );
+        }
+    }
+
+    // Every window that could be picked, and the element in it.
+    let windows = crate::pick::window::list_windows();
+    println!("INFO there are {} windows to pick", windows.len());
+    let mut with_element = 0;
+    for info in windows.iter().take(1) {
+        for line in crate::pick::element::tree(info.hwnd, 2) {
+            println!("INFO tree of {:?}: {}", info.title, line);
+        }
+    }
+    for info in windows.iter().take(40) {
+        let centre = (
+            (info.rect.left + info.rect.right) / 2,
+            (info.rect.top + info.rect.bottom) / 2,
+        );
+        if let Some(element) = crate::pick::element::pick_element(info.hwnd, centre, info.rect) {
+            with_element += 1;
+            println!(
+                "INFO window {:?} has the element {:?} ({:?})",
+                info.title, element.name, element.kind
+            );
+        }
+    }
+    println!("INFO {with_element} of the windows have an element");
+    println!(
+        "INFO the element recognition is {}",
+        if with_element > 0 {
+            "working"
+        } else {
+            "not finding anything (a window without UI Automation has no elements)"
+        }
+    );
+
+    report.finish("PICK_SELFTEST")
 }
 
 /// The capture, the annotations and the save.

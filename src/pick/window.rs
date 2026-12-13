@@ -58,6 +58,31 @@ pub fn pick_window(point: (i32, i32)) -> Option<WindowInfo> {
     search.found
 }
 
+/// Every window that may be suggested, topmost first.
+pub fn list_windows() -> Vec<WindowInfo> {
+    let mut found: Vec<WindowInfo> = Vec::new();
+
+    // SAFETY: the list is a valid out-parameter and the callback only
+    // writes through it.
+    unsafe {
+        let _ = EnumWindows(
+            Some(collect_all),
+            LPARAM(&mut found as *mut Vec<WindowInfo> as isize),
+        );
+    }
+
+    found
+}
+
+/// The window procedure of the enumeration that collects every window.
+unsafe extern "system" fn collect_all(window: HWND, data: LPARAM) -> BOOL {
+    let found = &mut *(data.0 as *mut Vec<WindowInfo>);
+    if let Some(info) = window_info(window) {
+        found.push(info);
+    }
+    TRUE
+}
+
 /// The window procedure of the enumeration.
 unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
     let search = &mut *(data.0 as *mut Search);

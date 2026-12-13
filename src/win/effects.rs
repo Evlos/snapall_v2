@@ -8,9 +8,9 @@ use anyhow::Result;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, InvalidateRect,
-    ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HALFTONE, SRCCOPY,
+    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EndPaint,
+    InvalidateRect, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, PAINTSTRUCT, SRCCOPY,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -139,6 +139,20 @@ pub fn shutter_wav() -> Vec<u8> {
         wav.extend_from_slice(&value.to_le_bytes());
     }
     wav
+}
+
+/// Whether a thumbnail is on the screen right now.
+///
+/// The self test uses it to check that the thumbnail disappears again.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn toast_is_visible() -> bool {
+    let class = wide(TOAST_CLASS);
+    // SAFETY: the class name is a NUL-terminated UTF-16 buffer that outlives
+    // the call.
+    let window = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::FindWindowW(PCWSTR(class.as_ptr()), None)
+    };
+    window.is_ok()
 }
 
 /// Shows the saved screenshot as a thumbnail in the bottom-right corner of the
@@ -349,13 +363,19 @@ fn position_toast(window: HWND, screen_rect: RECT, dpi: u32) {
 fn draw_toast(window: HWND, image: &BgraImage) {
     // SAFETY: the window and the image are valid.
     unsafe {
-        let window_dc = GetDC(Some(window));
+        // The painting has to go through BeginPaint/EndPaint: with GetDC the
+        // update region is never cleared, and the window would ask to be
+        // painted again and again — the queue fills up with WM_PAINT and the
+        // timer that fades the thumbnail out never gets through.
+        let mut paint = PAINTSTRUCT::default();
+        let window_dc = BeginPaint(window, &mut paint);
+
         let mut rect = RECT::default();
         let _ = GetClientRect(window, &mut rect);
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         if width <= 0 || height <= 0 {
-            let _ = ReleaseDC(Some(window), window_dc);
+            let _ = EndPaint(window, &paint);
             return;
         }
 
@@ -429,7 +449,7 @@ fn draw_toast(window: HWND, image: &BgraImage) {
         SelectObject(memory_dc, previous);
         let _ = DeleteObject(bitmap.into());
         let _ = DeleteDC(memory_dc);
-        let _ = ReleaseDC(Some(window), window_dc);
+        let _ = EndPaint(window, &paint);
     }
 }
 

@@ -1016,3 +1016,149 @@ mod tray_menu {
         assert!(entries[1].1.ends_with("PrintScreen"), "{:?}", entries[1].1);
     }
 }
+
+/// The thumbnail that shows up after a screenshot.
+mod thumbnail {
+    use crate::image::BgraImage;
+    use crate::win::effects::{show_save_thumbnail, toast_is_visible};
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn the_thumbnail_disappears_again() {
+        let image = BgraImage::new(64, 48);
+        let rect = RECT {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 48,
+        };
+
+        show_save_thumbnail(&image, rect).expect("the thumbnail could not be shown");
+
+        // It shows up ...
+        let mut appeared = false;
+        for _ in 0..30 {
+            if toast_is_visible() {
+                appeared = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert!(appeared, "the thumbnail did not appear");
+
+        // ... and it goes away again.
+        for _ in 0..60 {
+            if !toast_is_visible() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("the thumbnail did not disappear");
+    }
+}
+
+/// The element recognition.
+mod element_picking {
+    use crate::pick::element::pick_element;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
+    };
+    use windows::Win32::Foundation::RECT;
+
+    unsafe extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// A window with a big static text in it.
+    ///
+    /// The static text is the kind of element the recognition offers: it is
+    /// big enough and it is not one of the small control types.
+    fn window_with_a_label() -> Option<(isize, RECT, (i32, i32))> {
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+        let instance = HINSTANCE(module.0);
+
+        let class = crate::win::class::register(
+            "SnapAllV2ElementTestWindow",
+            WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+
+        let parent = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class.name(),
+                PCWSTR::null(),
+                WS_OVERLAPPED | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+
+        let static_class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(static_class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE,
+                20,
+                20,
+                300,
+                200,
+                Some(parent),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+
+        let host = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        Some((parent.0 as isize, host, (170, 120)))
+    }
+
+    #[test]
+    fn an_element_is_found_in_a_window() {
+        let Some((hwnd, host, point)) = window_with_a_label() else {
+            panic!("the test window could not be created");
+        };
+
+        let element = pick_element(hwnd, point, host);
+        assert!(
+            element.is_some(),
+            "the element under the mouse was not found"
+        );
+
+        let element = element.unwrap();
+        // The element has to be the label, not the whole window.
+        assert!(
+            element.rect.right - element.rect.left <= host.right - host.left,
+            "the element is bigger than the window: {:?}",
+            element.rect
+        );
+    }
+}

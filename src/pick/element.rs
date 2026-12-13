@@ -10,6 +10,19 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Accessibility::{
     IUIAutomation, IUIAutomationElement, CUIAutomation, UIA_CONTROLTYPE_ID,
+    UIA_ButtonControlTypeId, UIA_CalendarControlTypeId, UIA_CheckBoxControlTypeId,
+    UIA_ComboBoxControlTypeId, UIA_CustomControlTypeId, UIA_DataGridControlTypeId,
+    UIA_DataItemControlTypeId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_HeaderControlTypeId, UIA_HeaderItemControlTypeId,
+    UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_PaneControlTypeId, UIA_ProgressBarControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_ScrollBarControlTypeId, UIA_SeparatorControlTypeId,
+    UIA_SliderControlTypeId, UIA_SpinnerControlTypeId, UIA_SplitButtonControlTypeId,
+    UIA_StatusBarControlTypeId, UIA_TabControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TableControlTypeId, UIA_TextControlTypeId, UIA_ThumbControlTypeId,
+    UIA_TitleBarControlTypeId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_WindowControlTypeId,
 };
 
 /// The smallest width an element may have to be picked, in physical pixels.
@@ -24,21 +37,21 @@ const MAX_DEPTH: u32 = 24;
 /// The original app leaves them out, so that the panel around a button is
 /// offered instead of the button itself.
 const EXCLUDED_CONTROL_TYPES: [UIA_CONTROLTYPE_ID; 15] = [
-    UIA_CONTROLTYPE_ID(50000), // Button
-    UIA_CONTROLTYPE_ID(50003), // MenuItem
-    UIA_CONTROLTYPE_ID(50002), // CheckBox
-    UIA_CONTROLTYPE_ID(50008), // RadioButton
-    UIA_CONTROLTYPE_ID(50004), // ComboBox
-    UIA_CONTROLTYPE_ID(50005), // Edit
-    UIA_CONTROLTYPE_ID(50007), // ListItem
-    UIA_CONTROLTYPE_ID(50012), // SplitButton
-    UIA_CONTROLTYPE_ID(50019), // Toolbar
-    UIA_CONTROLTYPE_ID(50010), // Slider
-    UIA_CONTROLTYPE_ID(50011), // ScrollBar
-    UIA_CONTROLTYPE_ID(50013), // Spinner
-    UIA_CONTROLTYPE_ID(50014), // Thumb
-    UIA_CONTROLTYPE_ID(50023), // TabItem
-    UIA_CONTROLTYPE_ID(50028), // TreeItem
+    UIA_ButtonControlTypeId,
+    UIA_MenuItemControlTypeId,
+    UIA_CheckBoxControlTypeId,
+    UIA_RadioButtonControlTypeId,
+    UIA_ComboBoxControlTypeId,
+    UIA_EditControlTypeId,
+    UIA_ListItemControlTypeId,
+    UIA_SplitButtonControlTypeId,
+    UIA_ToolBarControlTypeId,
+    UIA_SliderControlTypeId,
+    UIA_ScrollBarControlTypeId,
+    UIA_SpinnerControlTypeId,
+    UIA_ThumbControlTypeId,
+    UIA_TabItemControlTypeId,
+    UIA_TreeItemControlTypeId,
 ];
 
 /// An element of another application.
@@ -147,6 +160,69 @@ unsafe fn describe(element: &IUIAutomationElement, rect: RECT) -> Option<Element
     })
 }
 
+/// The elements of a window, for the diagnostics.
+pub fn tree(hwnd: isize, _max_depth: u32) -> Vec<String> {
+    let mut lines = Vec::new();
+
+    // SAFETY: the automation object is created and used on this thread only.
+    unsafe {
+        let automation: IUIAutomation = match CoCreateInstance(
+            &CUIAutomation,
+            None,
+            CLSCTX_INPROC_SERVER,
+        ) {
+            Ok(automation) => automation,
+            Err(error) => {
+                lines.push(format!("the automation object could not be created: {error}"));
+                return lines;
+            }
+        };
+
+        let Ok(root) = automation.ElementFromHandle(HWND(hwnd as *mut c_void)) else {
+            lines.push("the root element could not be read".to_string());
+            return lines;
+        };
+        lines.push(format!(
+            "root name={:?} type={:?} rect={:?}",
+            root.CurrentName().map(|name| name.to_string()).ok(),
+            root.CurrentControlType().map(|kind| kind.0).ok(),
+            root.CurrentBoundingRectangle().ok()
+        ));
+
+        let Ok(walker) = automation.ControlViewWalker() else {
+            lines.push("the tree walker could not be created".to_string());
+            return lines;
+        };
+
+        let mut child = match walker.GetFirstChildElement(&root) {
+            Ok(child) => child,
+            Err(_) => {
+                lines.push("the root has no children".to_string());
+                return lines;
+            }
+        };
+        let mut count = 0;
+        loop {
+            count += 1;
+            lines.push(format!(
+                "  child name={:?} type={:?} rect={:?}",
+                child.CurrentName().map(|name| name.to_string()).ok(),
+                child.CurrentControlType().map(|kind| kind.0).ok(),
+                child.CurrentBoundingRectangle().ok()
+            ));
+            if count > 8 {
+                break;
+            }
+            match walker.GetNextSiblingElement(&child) {
+                Ok(next) => child = next,
+                Err(_) => break,
+            }
+        }
+    }
+
+    lines
+}
+
 /// Whether the candidate is better than the one that was found so far.
 ///
 /// The smaller element wins; when they are the same size, the deeper one does.
@@ -171,45 +247,86 @@ pub fn clip_to(rect: RECT, host: RECT) -> RECT {
 
 /// The name of the control type, in Chinese.
 fn control_type_name(control_type: UIA_CONTROLTYPE_ID) -> &'static str {
-    match control_type.0 {
-        50000 => "按钮",
-        50001 => "日历",
-        50002 => "复选框",
-        50003 => "菜单项",
-        50004 => "组合框",
-        50005 => "编辑框",
-        50006 => "静态文本",
-        50007 => "列表项",
-        50008 => "单选按钮",
-        50009 => "图片",
-        50010 => "滑块",
-        50011 => "滚动条",
-        50012 => "拆分按钮",
-        50013 => "微调框",
-        50014 => "滑块手柄",
-        50015 => "标题栏",
-        50016 => "菜单栏",
-        50017 => "菜单",
-        50018 => "数据项",
-        50019 => "工具栏",
-        50020 => "状态栏",
-        50021 => "选项卡",
-        50022 => "选项卡项",
-        50023 => "选项卡项",
-        50024 => "文本",
-        50025 => "文档",
-        50026 => "分隔符",
-        50027 => "进度条",
-        50028 => "树项",
-        50029 => "树",
-        50030 => "自定义",
-        50031 => "组",
-        50032 => "标题",
-        50033 => "帮助",
-        50034 => "窗格",
-        50035 => "表",
-        50036 => "标题栏",
-        _ => "元素",
+    if control_type == UIA_ButtonControlTypeId {
+        "按钮"
+    } else if control_type == UIA_CalendarControlTypeId {
+        "日历"
+    } else if control_type == UIA_CheckBoxControlTypeId {
+        "复选框"
+    } else if control_type == UIA_ComboBoxControlTypeId {
+        "组合框"
+    } else if control_type == UIA_CustomControlTypeId {
+        "自定义"
+    } else if control_type == UIA_DataGridControlTypeId {
+        "数据表格"
+    } else if control_type == UIA_DataItemControlTypeId {
+        "数据项"
+    } else if control_type == UIA_DocumentControlTypeId {
+        "文档"
+    } else if control_type == UIA_EditControlTypeId {
+        "编辑框"
+    } else if control_type == UIA_GroupControlTypeId {
+        "组"
+    } else if control_type == UIA_HeaderControlTypeId {
+        "标题"
+    } else if control_type == UIA_HeaderItemControlTypeId {
+        "标题项"
+    } else if control_type == UIA_HyperlinkControlTypeId {
+        "链接"
+    } else if control_type == UIA_ImageControlTypeId {
+        "图片"
+    } else if control_type == UIA_ListControlTypeId {
+        "列表"
+    } else if control_type == UIA_ListItemControlTypeId {
+        "列表项"
+    } else if control_type == UIA_MenuBarControlTypeId {
+        "菜单栏"
+    } else if control_type == UIA_MenuControlTypeId {
+        "菜单"
+    } else if control_type == UIA_MenuItemControlTypeId {
+        "菜单项"
+    } else if control_type == UIA_PaneControlTypeId {
+        "面板"
+    } else if control_type == UIA_ProgressBarControlTypeId {
+        "进度条"
+    } else if control_type == UIA_RadioButtonControlTypeId {
+        "单选按钮"
+    } else if control_type == UIA_ScrollBarControlTypeId {
+        "滚动条"
+    } else if control_type == UIA_SeparatorControlTypeId {
+        "分隔符"
+    } else if control_type == UIA_SliderControlTypeId {
+        "滑块"
+    } else if control_type == UIA_SpinnerControlTypeId {
+        "微调框"
+    } else if control_type == UIA_SplitButtonControlTypeId {
+        "拆分按钮"
+    } else if control_type == UIA_StatusBarControlTypeId {
+        "状态栏"
+    } else if control_type == UIA_TabControlTypeId {
+        "选项卡"
+    } else if control_type == UIA_TabItemControlTypeId {
+        "选项卡项"
+    } else if control_type == UIA_TableControlTypeId {
+        "表格"
+    } else if control_type == UIA_TextControlTypeId {
+        "文本"
+    } else if control_type == UIA_ThumbControlTypeId {
+        "滑块手柄"
+    } else if control_type == UIA_TitleBarControlTypeId {
+        "标题栏"
+    } else if control_type == UIA_ToolBarControlTypeId {
+        "工具栏"
+    } else if control_type == UIA_ToolTipControlTypeId {
+        "提示"
+    } else if control_type == UIA_TreeControlTypeId {
+        "树"
+    } else if control_type == UIA_TreeItemControlTypeId {
+        "树项"
+    } else if control_type == UIA_WindowControlTypeId {
+        "窗口"
+    } else {
+        "元素"
     }
 }
 

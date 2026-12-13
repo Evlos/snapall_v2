@@ -28,12 +28,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, PostQuitMessage, SendMessageW,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CW_USEDEFAULT,
     ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HMENU, MSG, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WNDCLASSW, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED,
-    WS_POPUP, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    SWP_NOZORDER, WNDCLASSW, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
+    WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 /// Class name of the settings window.
@@ -118,17 +118,16 @@ fn run() -> Result<()> {
 unsafe fn run_inner() -> Result<()> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 
-    let class_name = wide(WINDOW_CLASS);
     let title = wide("设置");
-    let class = WNDCLASSW {
-        lpfnWndProc: Some(settings_window_proc),
-        hInstance: instance,
-        lpszClassName: PCWSTR(class_name.as_ptr()),
-        hbrBackground: GetSysColorBrush(SYS_COLOR_INDEX(15)), // COLOR_BTNFACE
-        ..Default::default()
-    };
-    // Registering the class twice is not fatal for us.
-    let _ = RegisterClassW(&class);
+    let class = crate::win::class::register(
+        WINDOW_CLASS,
+        WNDCLASSW {
+            lpfnWndProc: Some(settings_window_proc),
+            hInstance: instance,
+            hbrBackground: GetSysColorBrush(SYS_COLOR_INDEX(15)), // COLOR_BTNFACE
+            ..Default::default()
+        },
+    )?;
 
     let settings = Settings::load();
     let state = Box::new(DialogState {
@@ -141,7 +140,7 @@ unsafe fn run_inner() -> Result<()> {
 
     let owner = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-        PCWSTR(class_name.as_ptr()),
+        class.name(),
         PCWSTR(title.as_ptr()),
         WS_OVERLAPPED | WS_POPUP,
         CW_USEDEFAULT,

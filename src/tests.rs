@@ -255,3 +255,71 @@ fn publishing_copies_the_image_to_the_clipboard() {
 
     let _ = std::fs::remove_dir_all(&directory);
 }
+
+#[test]
+fn a_registered_window_class_can_create_a_window() {
+    // The class name has to stay alive while the class is registered. When it
+    // does not, the class is registered under a garbage name and the window
+    // cannot be created afterwards, which is what the settings dialog and the
+    // thumbnail toast used to suffer from.
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
+
+    unsafe extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("no module handle");
+    let instance = HINSTANCE(module.0);
+
+    let class_name = "SnapAllV2TestWindowClass";
+    let class = crate::win::class::register(
+        class_name,
+        WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            ..Default::default()
+        },
+    )
+    .expect("the window class could not be registered");
+
+    // Registering the same class again has to stay harmless: the app opens
+    // the same class more than once.
+    crate::win::class::register(
+        class_name,
+        WNDCLASSW {
+            lpfnWndProc: Some(window_proc),
+            hInstance: instance,
+            ..Default::default()
+        },
+    )
+    .expect("registering the window class twice must not fail");
+
+    let title: Vec<u16> = "test".encode_utf16().chain(std::iter::once(0)).collect();
+    let window = unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            class.name(),
+            PCWSTR(title.as_ptr()),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+    };
+    assert!(window.is_ok(), "the window of the registered class was not created");
+}

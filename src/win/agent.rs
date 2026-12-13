@@ -7,7 +7,6 @@ use std::sync::{mpsc as std_mpsc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -18,12 +17,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HCURSOR, HICON,
-    LoadImageW, PostMessageW, PostQuitMessage, PostThreadMessageW, RegisterClassW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, UnregisterClassW, IMAGE_ICON,
-    LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WNDCLASS_STYLES, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, LoadImageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, TrackPopupMenu,
+    TranslateMessage, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
+    WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 
 use crate::win::registry::Settings;
@@ -134,7 +132,6 @@ pub fn spawn(commands: async_channel::Sender<AppCommand>) -> Result<AgentHandle>
 
 /// The body of the agent thread.
 fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
-    let class_name = wide(WINDOW_CLASS);
     let title = wide(WINDOW_TITLE);
 
     // SAFETY: querying the handle of the running module has no preconditions.
@@ -147,35 +144,29 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
     };
     let instance = HINSTANCE(module.0);
 
-    // SAFETY: the class description is a valid, initialised structure and the
-    // class name outlives the registration.
-    let registered = unsafe {
-        let class = WNDCLASSW {
-            style: WNDCLASS_STYLES(0),
+    // The class description is a valid, initialised structure; the helper
+    // keeps the class name alive for the registration.
+    let class = match crate::win::class::register(
+        WINDOW_CLASS,
+        WNDCLASSW {
             lpfnWndProc: Some(window_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
             hInstance: instance,
-            hIcon: HICON(std::ptr::null_mut()),
-            hCursor: HCURSOR(std::ptr::null_mut()),
-            hbrBackground: HBRUSH(std::ptr::null_mut()),
-            lpszMenuName: PCWSTR::null(),
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-        };
-        RegisterClassW(&class)
+            ..Default::default()
+        },
+    ) {
+        Ok(class) => class,
+        Err(error) => {
+            let _ = ready.send(Err(format!("{error}")));
+            return;
+        }
     };
-    if registered == 0 {
-        let error = windows::core::Error::from_thread();
-        let _ = ready.send(Err(format!("RegisterClassW failed: {error}")));
-        return;
-    }
 
     // SAFETY: the window is created with a registered class and a valid
     // instance handle; the hidden window only exists to own the tray icon.
     let window = match unsafe {
         CreateWindowExW(
             WS_EX_TOOLWINDOW,
-            PCWSTR(class_name.as_ptr()),
+            class.name(),
             PCWSTR(title.as_ptr()),
             WS_OVERLAPPED,
             0,
@@ -191,8 +182,8 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
         Ok(window) => window,
         Err(error) => {
             let _ = ready.send(Err(format!("CreateWindowExW failed: {error}")));
-            // SAFETY: the class was registered above.
-            let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(instance)) };
+            // The class was registered above.
+            crate::win::class::unregister(WINDOW_CLASS, instance);
             return;
         }
     };
@@ -244,8 +235,8 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
     }
     // SAFETY: the window was created by this thread.
     let _ = unsafe { DestroyWindow(window) };
-    // SAFETY: the class was registered by this thread.
-    let _ = unsafe { UnregisterClassW(PCWSTR(class_name.as_ptr()), Some(instance)) };
+    // The class was registered by this thread.
+    crate::win::class::unregister(WINDOW_CLASS, instance);
     if !icon.is_invalid() {
         // SAFETY: the icon was loaded by this thread and is not in use anymore.
         let _ = unsafe { DestroyIcon(icon) };

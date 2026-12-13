@@ -26,13 +26,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, HWND_NOTOPMOST,
-    HWND_TOPMOST, LoadCursorW, PostQuitMessage, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TrackPopupMenu,
-    TranslateMessage, CS_DBLCLKS, HTCLIENT, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MSG, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSEXW, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    HWND_TOPMOST, LoadCursorW, PostQuitMessage, SendMessageW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_DBLCLKS, HTCLIENT, IDC_ARROW, LWA_ALPHA, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_CLOSE, WM_CONTEXTMENU, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_RBUTTONUP, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WNDCLASSW,
 };
 
 /// Class name of the floating window.
@@ -214,48 +214,33 @@ thread_local! {
     static WINDOW: RefCell<Option<Box<FloatingWindow>>> = const { RefCell::new(None) };
 }
 
-/// The atom of the registered window class.
+/// The registered window class.
 ///
 /// Registering the class twice is not an error: the class is already there and
 /// points at the same window procedure.
-static CLASS_ATOM: LazyLock<Result<u16, String>> = LazyLock::new(|| unsafe {
+static CLASS: LazyLock<Result<crate::win::class::RegisteredClass, String>> = LazyLock::new(|| {
     // SAFETY: querying the handle of the running module has no preconditions.
-    let module = match GetModuleHandleW(PCWSTR::null()) {
+    let module = match unsafe { GetModuleHandleW(PCWSTR::null()) } {
         Ok(module) => module,
         Err(error) => return Err(format!("GetModuleHandleW failed: {error}")),
     };
 
-    let class_name = wide(WINDOW_CLASS);
-    let class = WNDCLASSEXW {
-        cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-        // The class must handle double clicks, otherwise saving the picture
-        // with a double click never arrives.
-        style: CS_DBLCLKS,
-        lpfnWndProc: Some(window_proc),
-        cbClsExtra: 0,
-        cbWndExtra: 0,
-        hInstance: HINSTANCE(module.0),
-        hIcon: Default::default(),
-        hCursor: match LoadCursorW(None, IDC_ARROW) {
-            Ok(cursor) => cursor,
-            Err(_) => Default::default(),
+    crate::win::class::register(
+        WINDOW_CLASS,
+        WNDCLASSW {
+            // The class must handle double clicks, otherwise saving the
+            // picture with a double click never arrives.
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(window_proc),
+            hInstance: HINSTANCE(module.0),
+            hCursor: match unsafe { LoadCursorW(None, IDC_ARROW) } {
+                Ok(cursor) => cursor,
+                Err(_) => Default::default(),
+            },
+            ..Default::default()
         },
-        hbrBackground: Default::default(),
-        lpszMenuName: PCWSTR::null(),
-        lpszClassName: PCWSTR(class_name.as_ptr()),
-        hIconSm: Default::default(),
-    };
-    let atom = RegisterClassExW(&class);
-    if atom == 0 {
-        let error = windows::core::Error::from_thread();
-        // 1410 is ERROR_CLASS_ALREADY_EXISTS.
-        if error.code().0 as u32 & 0xFFFF != 1410 {
-            return Err(format!("RegisterClassExW failed: {error}"));
-        }
-        Ok(1)
-    } else {
-        Ok(atom)
-    }
+    )
+    .map_err(|error| format!("{error}"))
 });
 
 /// Runs `f` with the state of the floating window of this thread.
@@ -290,10 +275,10 @@ pub fn show(image: BgraImage, process_name: String) {
 
 /// The body of the floating window thread.
 fn run(image: BgraImage, process_name: String) -> Result<()> {
-    match &*CLASS_ATOM {
-        Ok(_) => {}
+    let class = match &*CLASS {
+        Ok(class) => class,
         Err(message) => return Err(anyhow!(message.clone())),
-    }
+    };
 
     // SAFETY: querying the handle of the running module has no preconditions.
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }?;
@@ -304,7 +289,6 @@ fn run(image: BgraImage, process_name: String) -> Result<()> {
 
     let (x, y) = initial_position(width, height);
 
-    let class_name = wide(WINDOW_CLASS);
     let title = wide(&process_name);
 
     WINDOW.with(|slot| {
@@ -322,7 +306,7 @@ fn run(image: BgraImage, process_name: String) -> Result<()> {
     let window = unsafe {
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            PCWSTR(class_name.as_ptr()),
+            class.name(),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
             x,

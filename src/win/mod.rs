@@ -2,6 +2,7 @@
 //! elevation, save effects and foreground-process lookup.
 
 pub mod agent;
+pub mod class;
 pub mod clipboard;
 pub mod effects;
 pub mod elevation;

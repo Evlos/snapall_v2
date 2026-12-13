@@ -16,9 +16,9 @@ use windows::Win32::Media::Audio::{PlaySoundW, SND_MEMORY, SND_SYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WNDCLASSW,
-    WM_CLOSE, WM_DESTROY, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    PostQuitMessage, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
+    TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WNDCLASSW, WM_CLOSE,
+    WM_DESTROY, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -133,15 +133,14 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 
-        let class_name = wide(TOAST_CLASS);
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(toast_window_proc),
-            hInstance: instance,
-            lpszClassName: PCWSTR(class_name.as_ptr()),
-            ..Default::default()
-        };
-        // Registering the class twice is not fatal for us.
-        let _ = RegisterClassW(&class);
+        let class = crate::win::class::register(
+            TOAST_CLASS,
+            WNDCLASSW {
+                lpfnWndProc: Some(toast_window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )?;
 
         let state = Box::new(Toast {
             image: image.clone(),
@@ -151,7 +150,7 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
         let title = wide("");
         let window = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            PCWSTR(class_name.as_ptr()),
+            class.name(),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
             0,

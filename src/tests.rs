@@ -987,3 +987,32 @@ mod naming {
         assert_eq!(button_at(toolbar, (100, 100)), None);
     }
 }
+
+/// The tray menu.
+mod tray_menu {
+    use crate::win::agent::tray_menu_entries;
+    use crate::win::registry::Settings;
+
+    #[test]
+    fn the_menu_has_every_entry() {
+        let entries = tray_menu_entries(&Settings::default());
+
+        assert_eq!(entries.len(), 5);
+        let texts: Vec<&str> = entries.iter().map(|(_, text)| text.as_str()).collect();
+
+        assert!(texts[0].starts_with("区域截图"), "{:?}", texts[0]);
+        assert!(texts[1].starts_with("活动窗口截图"), "{:?}", texts[1]);
+        assert_eq!(texts[2], "整屏截图");
+        assert_eq!(texts[3], "设置...");
+        assert_eq!(texts[4], "退出");
+    }
+
+    #[test]
+    fn the_hotkeys_are_shown_behind_the_entries() {
+        let entries = tray_menu_entries(&Settings::default());
+
+        // The default hotkeys: Alt+Shift+F and Print Screen.
+        assert!(entries[0].1.ends_with("Alt+Shift+F"), "{:?}", entries[0].1);
+        assert!(entries[1].1.ends_with("PrintScreen"), "{:?}", entries[1].1);
+    }
+}

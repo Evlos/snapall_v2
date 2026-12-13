@@ -359,6 +359,32 @@ unsafe extern "system" fn default_window_proc(
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 
+/// The entries of the tray menu: their command id and their text.
+///
+/// The text of the two hotkey entries shows the shortcut behind them, the
+/// same way the original app does it.
+pub fn tray_menu_entries(config: &Settings) -> Vec<(usize, String)> {
+    vec![
+        (
+            MENU_REGION,
+            format!(
+                "{LABEL_REGION}\t{}",
+                crate::win::registry::format_hotkey((config.region_mods, config.region_vk))
+            ),
+        ),
+        (
+            MENU_ACTIVE_WINDOW,
+            format!(
+                "{LABEL_ACTIVE_WINDOW}\t{}",
+                crate::win::registry::format_hotkey((config.active_mods, config.active_vk))
+            ),
+        ),
+        (MENU_FULL, LABEL_FULL.to_string()),
+        (MENU_SETTINGS, LABEL_SETTINGS.to_string()),
+        (MENU_EXIT, LABEL_EXIT.to_string()),
+    ]
+}
+
 /// Maps a tray menu id to the command it triggers.
 fn menu_command(id: usize) -> Option<AppCommand> {
     match id {
@@ -409,17 +435,12 @@ fn show_tray_menu(window: HWND) {
 
     // The menu shows the hotkeys behind the entries, like the original app.
     let config = Settings::load();
-    let region = wide(&format!(
-        "{LABEL_REGION}\t{}",
-        crate::win::registry::format_hotkey((config.region_mods, config.region_vk))
-    ));
-    let active_window = wide(&format!(
-        "{LABEL_ACTIVE_WINDOW}\t{}",
-        crate::win::registry::format_hotkey((config.active_mods, config.active_vk))
-    ));
-    let full = wide(LABEL_FULL);
-    let settings = wide(LABEL_SETTINGS);
-    let exit = wide(LABEL_EXIT);
+    let entries = tray_menu_entries(&config);
+    let region = wide(&entries[0].1);
+    let active_window = wide(&entries[1].1);
+    let full = wide(&entries[2].1);
+    let settings = wide(&entries[3].1);
+    let exit = wide(&entries[4].1);
 
     // SAFETY: the menu handle is valid and the labels are NUL-terminated UTF-16
     // buffers that outlive the calls.

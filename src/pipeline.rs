@@ -93,5 +93,9 @@ pub fn publish_image(
         eprintln!("[snapall] warning: the thumbnail could not be shown: {error}");
     }
 
+    // The app has no window of its own, so the balloon is the confirmation
+    // that the screenshot was written.
+    crate::win::agent::notify(&format!("已保存到 {}", path.display()));
+
     Ok(path)
 }

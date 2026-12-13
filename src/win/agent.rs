@@ -13,12 +13,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{
-    Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+    Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
+    NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, SetTimer,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW,
+    LoadImageW, PostMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, SetTimer,
     TrackPopupMenu, TranslateMessage, HICON, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING,
     MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
     WM_LBUTTONDBLCLK, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
@@ -37,10 +38,14 @@ const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 /// Message that asks the agent to re-register the global hotkeys.
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 2;
+/// Message that asks the running instance to show a balloon.
+const WM_SHOW_BALLOON: u32 = WM_APP + 3;
 /// Timer that samples the foreground window.
 const TIMER_SAMPLE: usize = 1;
 /// How often the foreground window is sampled, in milliseconds.
 const SAMPLE_INTERVAL_MS: u32 = 400;
+/// The longest text a balloon may have.
+const BALLOON_TEXT_LIMIT: usize = 240;
 /// Resource id of the embedded application icon.
 const ICON_RESOURCE_ID: usize = 101;
 
@@ -312,6 +317,18 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_SHOW_BALLOON => {
+            // Another instance of the app asks for a balloon, for example
+            // because it is already running.
+            let text = PENDING_BALLOON
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(text) = text {
+                show_tray_balloon(window, &text);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
             // SAFETY: posting WM_QUIT ends the message loop of this thread.
             unsafe { PostQuitMessage(0) };
@@ -473,6 +490,66 @@ pub fn reload_hotkeys(settings: &Settings) -> Result<()> {
 /// The hotkeys that the agent should register next.
 static PENDING_HOTKEYS: Mutex<Option<Settings>> = Mutex::new(None);
 
+/// The text of the balloon the running instance should show.
+static PENDING_BALLOON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Shows a balloon on the tray icon of the running instance.
+///
+/// The app is a tray app without a window, so the balloon is the only way to
+/// tell the user something. A second instance uses this to say that the app is
+/// already running.
+pub fn notify(text: &str) {
+    let class = wide(WINDOW_CLASS);
+    // SAFETY: the class name is a NUL-terminated UTF-16 buffer that outlives
+    // the call.
+    let window = match unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) } {
+        Ok(window) => window,
+        Err(_) => {
+            // No instance is running, so there is no tray icon to show the
+            // balloon on.
+            return;
+        }
+    };
+
+    {
+        let mut slot = PENDING_BALLOON
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some(text.to_string());
+    }
+
+    // SAFETY: posting a message to the agent window of the running instance
+    // is safe.
+    let _ = unsafe { PostMessageW(Some(window), WM_SHOW_BALLOON, WPARAM(0), LPARAM(0)) };
+}
+
+/// Shows a balloon on the tray icon.
+fn show_tray_balloon(window: HWND, text: &str) {
+    // The balloon text is limited, the shell truncates it as well.
+    let truncated: String = text.chars().take(BALLOON_TEXT_LIMIT).collect();
+    let mut info = [0u16; 256];
+    for (index, unit) in truncated.encode_utf16().take(info.len()).enumerate() {
+        info[index] = unit;
+    }
+
+    let notification = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO,
+        szInfo: info,
+        szInfoTitle: title_buffer(WINDOW_TITLE),
+        ..Default::default()
+    };
+
+    // SAFETY: the notification data is fully initialised.
+    let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &notification) }.as_bool();
+    if !shown {
+        eprintln!("[snapall] warning: the balloon could not be shown");
+    }
+}
+
 /// Registers the global hotkeys. A hotkey that is already owned by another
 /// application is reported but does not stop the app.
 fn register_hotkeys(window: HWND) {
@@ -498,6 +575,7 @@ fn register_hotkeys_with(window: HWND, settings: &Settings) {
                 "[snapall] warning: the region hotkey (Alt+Shift+F) could not be registered, \
                  another application is probably using it"
             );
+            notify("区域截图快捷键注册失败，可能被其它程序占用。");
         }
     }
 
@@ -517,6 +595,7 @@ fn register_hotkeys_with(window: HWND, settings: &Settings) {
                 "[snapall] warning: the active-window hotkey (PrintScreen) is already \
                  owned by another application"
             );
+            notify("活动窗口快捷键注册失败，可能被其它程序占用。");
         }
     }
 }
@@ -565,6 +644,18 @@ fn tip_buffer(text: &str) -> [u16; 128] {
         tip[index] = unit;
     }
     tip
+}
+
+/// Builds the NUL-padded title of a balloon.
+fn title_buffer(text: &str) -> [u16; 64] {
+    let mut title = [0u16; 64];
+    for (index, unit) in text.encode_utf16().enumerate() {
+        if index >= title.len() {
+            break;
+        }
+        title[index] = unit;
+    }
+    title
 }
 
 /// A NUL-terminated UTF-16 copy of `text`.

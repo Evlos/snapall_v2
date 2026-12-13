@@ -35,6 +35,9 @@ pub fn run() -> Result<()> {
         // second elevated copy.
         if !acquire_single_instance()? {
             eprintln!("[snapall] another instance is already running");
+            // The app has no window, so the running instance shows the
+            // balloon; the user has to see that nothing happened.
+            crate::win::agent::notify("程序已在运行。");
             return Ok(());
         }
 
@@ -52,6 +55,9 @@ pub fn run() -> Result<()> {
         }
     } else if !acquire_single_instance_waiting(Duration::from_secs(5))? {
         eprintln!("[snapall] another instance is already running");
+        // The app has no window, so the running instance shows the balloon;
+        // the user has to see that nothing happened.
+        crate::win::agent::notify("程序已在运行。");
         return Ok(());
     }
 

@@ -778,6 +778,10 @@ impl Cropper {
 
         if let Err(error) = copy_bgra_to_clipboard(&image) {
             eprintln!("[snapall] the region could not be copied to the clipboard: {error}");
+        } else {
+            // The copy does not write a file, so there is no shutter sound;
+            // the balloon tells the user that the clipboard has the picture.
+            crate::win::agent::notify("已复制到剪贴板");
         }
 
         window.remove_window();

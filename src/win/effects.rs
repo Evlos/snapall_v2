@@ -159,7 +159,6 @@ pub fn toast_is_visible() -> bool {
 /// monitor that the capture came from, and fades it out again.
 pub fn show_save_thumbnail(image: &BgraImage, screen_rect: RECT) -> Result<()> {
     let image = image.clone();
-    let screen_rect = screen_rect;
 
     std::thread::spawn(move || {
         if let Err(error) = run_toast(&image, screen_rect) {

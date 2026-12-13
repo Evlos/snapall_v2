@@ -1,3 +1,5 @@
 target/
 bin/
 __pycache__/
+snapall_v2-*.zip
+snapall_v2-*.sha256

@@ -222,7 +222,8 @@ fn element_worker(
         }
 
         if let Some(info) = found {
-            let _ = results.send(PickResult::Element { info });
+            // The channel is unbounded, so this never fails.
+            let _ = results.try_send(PickResult::Element { info });
         }
     }
 }

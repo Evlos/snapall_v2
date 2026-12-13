@@ -59,7 +59,7 @@ const ZOOM_STEP: f64 = 1.15;
 const MIN_SIZE: i32 = 16;
 
 /// The colour of the one pixel border around the picture.
-const BORDER_COLOR: COLORREF = COLORREF(0x0042_3C_3C);
+const BORDER_COLOR: COLORREF = COLORREF(0x0042_3C3C);
 
 /// The window state. It only ever lives on the thread that owns the window.
 struct FloatingWindow {
@@ -233,10 +233,7 @@ static CLASS: LazyLock<Result<crate::win::class::RegisteredClass, String>> = Laz
             style: CS_DBLCLKS,
             lpfnWndProc: Some(window_proc),
             hInstance: HINSTANCE(module.0),
-            hCursor: match unsafe { LoadCursorW(None, IDC_ARROW) } {
-                Ok(cursor) => cursor,
-                Err(_) => Default::default(),
-            },
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default(),
             ..Default::default()
         },
     )

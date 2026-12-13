@@ -1,0 +1,4 @@
+# The toolchain the CI builds with. Local builds use the same one.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt"]

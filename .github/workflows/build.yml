@@ -1,0 +1,143 @@
+name: build
+
+# 每次推送都编译；打 v* 标签时把产物挂到 Release 上。
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------------
+  # 编译出可以在不同系统上运行的可执行文件。
+  #
+  # 这个程序是 Windows 专用（Win32 + GPUI 的 Windows 后端），所以矩阵里是
+  # Windows 的两个架构：x64 是正式产物，ARM64 还在试（GPUI 与 D3D11 的依赖
+  # 能不能在 ARM64 上链接还没验证过，所以这一项失败不影响主流程）。
+  # ---------------------------------------------------------------------
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.experimental }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            experimental: false
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
+            experimental: true
+
+    steps:
+      - name: 取出代码
+        uses: actions/checkout@v4
+
+      - name: 装 Rust（${{ matrix.target }}）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: clippy, rustfmt
+
+      - name: 缓存编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: 编译 release
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: 打包
+        shell: pwsh
+        run: |
+          $target = "${{ matrix.target }}"
+          $exe = "target\$target\release\snapall_v2.exe"
+          if (-not (Test-Path $exe)) {
+            Write-Error "the executable was not built: $exe"
+            exit 1
+          }
+          $zip = "snapall_v2-$target.zip"
+          Compress-Archive -Path $exe -DestinationPath $zip -Force
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash
+          Write-Host "sha256 $hash"
+          "sha256=$hash" | Out-File -FilePath "snapall_v2-$target.sha256" -Encoding ascii
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: snapall_v2-${{ matrix.target }}
+          path: |
+            snapall_v2-${{ matrix.target }}.zip
+            snapall_v2-${{ matrix.target }}.sha256
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------
+  # 静态检查：clippy 不许有警告，测试代码要能编译。
+  #
+  # 测试本身不在 CI 里跑：其中几条要真的抓屏、真的用剪贴板，需要一个
+  # 交互式桌面，GitHub 的 runner 没有。
+  # ---------------------------------------------------------------------
+  checks:
+    name: checks
+    runs-on: windows-latest
+    steps:
+      - name: 取出代码
+        uses: actions/checkout@v4
+
+      - name: 装 Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: 缓存编译产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: checks
+
+      - name: clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: 编译测试
+        run: cargo test --no-run
+
+  # ---------------------------------------------------------------------
+  # 打标签时把 x64 的产物挂到 Release 上。
+  # ---------------------------------------------------------------------
+  release:
+    name: release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: 取出代码
+        uses: actions/checkout@v4
+
+      - name: 取下产物
+        uses: actions/download-artifact@v4
+        with:
+          name: snapall_v2-x86_64-pc-windows-msvc
+          path: artifacts
+
+      - name: 发布
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
+          body: |
+            Windows 截图工具（Rust + GPUI 重写版）。
+
+            * `snapall_v2-x86_64-pc-windows-msvc.zip` —— 解压后直接运行 `snapall_v2.exe`
+            * 默认以管理员身份启动（可在设置里关掉）
+            * 快捷键：`Alt+Shift+F` 区域截图，`Print Screen` 活动窗口截图
+
+            校验和见同目录下的 `.sha256` 文件。

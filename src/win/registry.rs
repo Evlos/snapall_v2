@@ -289,7 +289,7 @@ fn read_string(name: &str) -> Option<String> {
             PCWSTR(value_name.as_ptr()),
             RRF_RT_REG_SZ,
             None,
-            Some(buffer.as_mut_ptr() as *mut u16 as *mut std::ffi::c_void),
+            Some(buffer.as_mut_ptr() as *mut std::ffi::c_void),
             Some(&mut written),
         )
     };

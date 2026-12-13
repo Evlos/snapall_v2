@@ -186,7 +186,7 @@ unsafe fn run_inner(sender: async_channel::Sender<Option<Settings>>) -> Result<(
 
     // The dialog is closed: take the state back and hand the result over.
     let state = Box::from_raw(state_pointer);
-    let _ = sender.send(if state.accepted {
+    let _ = sender.try_send(if state.accepted {
         Some(state.settings.clone())
     } else {
         None
@@ -196,6 +196,7 @@ unsafe fn run_inner(sender: async_channel::Sender<Option<Settings>>) -> Result<(
 }
 
 /// Creates the child controls of the dialog.
+#[allow(clippy::too_many_arguments)]
 unsafe fn create_controls(owner: HWND) -> Result<()> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 

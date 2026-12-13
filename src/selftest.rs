@@ -558,22 +558,42 @@ fn window() -> i32 {
         }
     };
 
-    // Without the title bar and the frame the picture is smaller.
-    let client = match capture_window(hwnd, true) {
+    // Without the title bar and the frame the picture is smaller. A window
+    // with a title bar is needed for that: a popup window has no frame.
+    let Some((captioned, _, _)) = crate::selftest_window::create_test_window_with_caption() else {
+        println!("SELFTEST FAIL reason=the-test-window-could-not-be-created");
+        crate::selftest_window::destroy_test_window(hwnd);
+        return 4;
+    };
+    let with_frame = match capture_window(captioned, false) {
         Ok(capture) => capture,
         Err(error) => {
             println!("SELFTEST FAIL reason=capture-failed detail={error}");
             crate::selftest_window::destroy_test_window(hwnd);
+            crate::selftest_window::destroy_test_window(captioned);
             return 4;
         }
     };
+    let without_frame = match capture_window(captioned, true) {
+        Ok(capture) => capture,
+        Err(error) => {
+            println!("SELFTEST FAIL reason=capture-failed detail={error}");
+            crate::selftest_window::destroy_test_window(hwnd);
+            crate::selftest_window::destroy_test_window(captioned);
+            return 4;
+        }
+    };
+    crate::selftest_window::destroy_test_window(captioned);
     report.check_value(
         "the-client-area-is-smaller",
-        client.image.width < capture.image.width
-            && client.image.height < capture.image.height,
+        without_frame.image.width < with_frame.image.width
+            && without_frame.image.height < with_frame.image.height,
         format!(
             "with-frame={}x{} without-frame={}x{}",
-            capture.image.width, capture.image.height, client.image.width, client.image.height
+            with_frame.image.width,
+            with_frame.image.height,
+            without_frame.image.width,
+            without_frame.image.height
         ),
     );
 

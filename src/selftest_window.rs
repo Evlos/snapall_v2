@@ -13,7 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, WNDCLASSW, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, WNDCLASSW, WS_CAPTION,
+    WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
 };
 
 /// The class name of the test window.
@@ -56,6 +57,47 @@ pub fn create_test_window() -> Option<(isize, i32, i32)> {
         .ok()?;
 
         // The window has to be painted before it is captured.
+        let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
+        let _ = UpdateWindow(window);
+
+        Some((window.0 as isize, WIDTH, HEIGHT))
+    }
+}
+
+/// Creates a test window with a title bar, like every normal window.
+///
+/// The client area of it is smaller than the window, which is what the
+/// capture without the title bar and the frame shows.
+pub fn create_test_window_with_caption() -> Option<(isize, i32, i32)> {
+    // SAFETY: the window is created and used on this thread only.
+    unsafe {
+        let instance: HINSTANCE = GetModuleHandleW(None).ok()?.into();
+        let class = crate::win::class::register(
+            "SnapAllV2SelfTestCaptionWindow",
+            WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+
+        let window = CreateWindowExW(
+            Default::default(),
+            class.name(),
+            PCWSTR::null(),
+            WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE,
+            0,
+            0,
+            WIDTH,
+            HEIGHT,
+            None,
+            None,
+            Some(instance),
+            None,
+        )
+        .ok()?;
+
         let _ = RedrawWindow(Some(window), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
         let _ = UpdateWindow(window);
 

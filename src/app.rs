@@ -109,7 +109,7 @@ fn dispatch(command: AppCommand, cx: &mut App) {
         AppCommand::Region => capture_region(cx),
         AppCommand::ActiveWindow => capture_active_window(cx),
         AppCommand::FullScreen => capture_full_screen(cx),
-        AppCommand::Settings => open_settings(),
+        AppCommand::Settings => open_settings(cx),
         AppCommand::Quit => quit(cx),
     }
 }
@@ -196,17 +196,29 @@ fn save_capture(capture: &crate::capture::CapturedScreen, process_name: &str) {
 }
 
 /// Opens the settings dialog.
-fn open_settings() {
-    // The dialog runs on its own thread and blocks until it is closed.
-    let Some(settings) = crate::ui::settings::show() else {
-        // The user cancelled the dialog.
-        return;
-    };
+///
+/// The dialog runs on its own thread and hands the result over a channel, so
+/// that the GPUI thread is never blocked while it is open.
+fn open_settings(cx: &mut App) {
+    let receiver = crate::ui::settings::open();
 
-    // The hotkeys may have changed, so the agent has to register them again.
-    if let Err(error) = crate::win::agent::reload_hotkeys(&settings) {
-        eprintln!("[snapall] warning: the hotkeys could not be re-registered: {error}");
-    }
+    cx.spawn(async move |cx| {
+        // The user may cancel the dialog, then there is nothing to do.
+        let Ok(Some(settings)) = receiver.recv().await else {
+            return;
+        };
+
+        let _ = cx.update(|_| {
+            // The hotkeys may have changed, so the agent has to register them
+            // again.
+            if let Err(error) = crate::win::agent::reload_hotkeys(&settings) {
+                eprintln!(
+                    "[snapall] warning: the hotkeys could not be re-registered: {error}"
+                );
+            }
+        });
+    })
+    .detach();
 }
 
 /// Quits the app.

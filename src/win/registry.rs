@@ -204,6 +204,28 @@ pub fn key_name(key: u32) -> String {
     }
 }
 
+/// The name of a colour, in Chinese.
+///
+/// A light colour is hard to see on a light background, so the name is always
+/// shown next to the colour.
+pub fn color_name(colorref: u32) -> String {
+    let r = colorref & 0xFF;
+    let g = (colorref >> 8) & 0xFF;
+    let b = (colorref >> 16) & 0xFF;
+
+    match (r, g, b) {
+        (255, 0, 0) => "红色".to_string(),
+        (255, 255, 255) => "白色".to_string(),
+        (0, 0, 0) => "黑色".to_string(),
+        (0, 0, 255) => "蓝色".to_string(),
+        (0, 255, 0) => "绿色".to_string(),
+        (255, 255, 0) => "黄色".to_string(),
+        (255, 0, 255) => "品红".to_string(),
+        (0, 255, 255) => "青色".to_string(),
+        _ => format!("#{r:02X}{g:02X}{b:02X}"),
+    }
+}
+
 /// Reads a `REG_DWORD` value. `None` means "not there" or "not readable".
 fn read_dword(name: &str) -> Option<u32> {
     let subkey = wide(REG_SUBKEY);

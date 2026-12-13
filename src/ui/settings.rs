@@ -5,33 +5,39 @@
 //! screenshots are saved, the JPEG quality, the colour of the annotations,
 //! the two hotkeys, and the three switches.
 //!
-//! The dialog runs on its own thread and blocks until it is closed, so that
-//! the app can apply the result.
+//! The dialog runs on its own thread and hands the result over a channel, so
+//! that the GPUI thread is never blocked by it.
 
-use crate::win::registry::{format_hotkey, Settings, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use crate::win::registry::{
+    color_name, format_hotkey, Settings, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN,
+};
 use anyhow::Result;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{GetSysColorBrush, SYS_COLOR_INDEX};
+use windows::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, GetSysColorBrush, InvalidateRect, HBRUSH, SYS_COLOR_INDEX,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
-use windows::Win32::System::Com::CoTaskMemFree;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, COINIT_APARTMENTTHREADED,
+};
 use windows::Win32::UI::Shell::{
-    SHBrowseForFolderW, SHGetPathFromIDListW, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
+    FileOpenDialog, IFileDialog, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetDlgItem, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, PostQuitMessage, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CW_USEDEFAULT,
-    ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HMENU, MSG, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW, WS_CHILD, WS_EX_DLGMODALFRAME,
-    WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, MessageBoxW, PostQuitMessage,
+    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+    ShowWindow, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON,
+    CW_USEDEFAULT, ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HMENU, MB_ICONWARNING, MB_OK, MSG,
+    SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW,
+    WS_BORDER, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST,
+    WS_OVERLAPPED, WS_POPUP, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 /// Class name of the settings window.
@@ -47,12 +53,8 @@ const ID_ACTIVE_HOTKEY: usize = 105;
 const ID_PROCESS_FOLDER: usize = 106;
 const ID_ELEVATE: usize = 107;
 const ID_AUTO_COPY: usize = 108;
-
-/// The result of the dialog, shared between the dialog thread and the caller.
-static RESULT: Mutex<Option<Settings>> = Mutex::new(None);
-
-/// Whether the dialog thread is still running.
-static DIALOG_ALIVE: AtomicBool = AtomicBool::new(false);
+const ID_DEFAULTS: usize = 109;
+const ID_MARK_SWATCH: usize = 110;
 
 /// The state of the settings window.
 struct DialogState {
@@ -64,56 +66,48 @@ struct DialogState {
     active_hotkey: (u32, u32),
     /// The colours the user picked in the colour dialog.
     custom_colors: [COLORREF; 16],
+    /// The brush that paints the colour swatch.
+    swatch_brush: HBRUSH,
+    /// Whether the user confirmed the dialog.
+    accepted: bool,
 }
 
-/// Opens the settings window and returns the new settings.
+/// Opens the settings window.
 ///
-/// Returns `None` when the user cancels the dialog.
-pub fn show() -> Option<Settings> {
-    *RESULT.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-    DIALOG_ALIVE.store(true, Ordering::SeqCst);
+/// The new settings are sent over the returned channel when the dialog is
+/// closed; `None` means that the user cancelled it. The caller is not
+/// blocked while the dialog is open.
+pub fn open() -> async_channel::Receiver<Option<Settings>> {
+    let (sender, receiver) = async_channel::bounded(1);
 
     // The dialog runs on its own thread, so that the GPUI thread is not
     // blocked while the dialog is open.
-    let handle = std::thread::spawn(|| {
-        if let Err(error) = run() {
-            eprintln!("[snapall] warning: the settings window failed: {error}");
-        }
-    });
-
-    // Wait for the dialog to finish.
-    loop {
-        let taken = RESULT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .take();
-        if let Some(value) = taken {
-            DIALOG_ALIVE.store(false, Ordering::SeqCst);
-            let _ = handle.join();
-            return Some(value);
-        }
-        if !DIALOG_ALIVE.load(Ordering::SeqCst) {
-            // The dialog thread is gone; it either wrote a result already or
-            // it failed.
-            let _ = handle.join();
-            return RESULT
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-        }
-        std::thread::sleep(std::time::Duration::from_millis(30));
+    if let Err(error) = std::thread::Builder::new()
+        .name("snapall-settings".to_string())
+        .spawn(move || {
+            if let Err(error) = run(sender) {
+                eprintln!("[snapall] warning: the settings window failed: {error}");
+            }
+        })
+    {
+        eprintln!("[snapall] warning: the settings thread could not be started: {error}");
     }
+
+    receiver
 }
 
 /// Creates the window and runs its message loop.
-fn run() -> Result<()> {
-    let result = unsafe { run_inner() };
-    DIALOG_ALIVE.store(false, Ordering::SeqCst);
+fn run(sender: async_channel::Sender<Option<Settings>>) -> Result<()> {
+    // The shell dialog needs COM; this thread is the one that opens it.
+    // SAFETY: the thread is not initialised yet.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+
+    let result = unsafe { run_inner(sender) };
     result
 }
 
 /// The actual window creation and message loop.
-unsafe fn run_inner() -> Result<()> {
+unsafe fn run_inner(sender: async_channel::Sender<Option<Settings>>) -> Result<()> {
     let instance: HINSTANCE = GetModuleHandleW(None)?.into();
 
     let title = wide("设置");
@@ -134,7 +128,10 @@ unsafe fn run_inner() -> Result<()> {
         region_hotkey: (settings.region_mods, settings.region_vk),
         active_hotkey: (settings.active_mods, settings.active_vk),
         custom_colors: [COLORREF(0); 16],
+        swatch_brush: HBRUSH(std::ptr::null_mut()),
+        accepted: false,
     });
+    let state_pointer = Box::into_raw(state);
 
     let owner = CreateWindowExW(
         WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
@@ -151,7 +148,7 @@ unsafe fn run_inner() -> Result<()> {
         None,
     )?;
     let owner = HWND(owner.0);
-    SetWindowLongPtrW(owner, GWLP_USERDATA, Box::into_raw(state) as isize);
+    SetWindowLongPtrW(owner, GWLP_USERDATA, state_pointer as isize);
 
     create_controls(owner)?;
     // The controls only exist after they have been created, so this is where
@@ -185,6 +182,14 @@ unsafe fn run_inner() -> Result<()> {
         let _ = TranslateMessage(&message);
         DispatchMessageW(&message);
     }
+
+    // The dialog is closed: take the state back and hand the result over.
+    let state = Box::from_raw(state_pointer);
+    let _ = sender.send(if state.accepted {
+        Some(state.settings.clone())
+    } else {
+        None
+    });
 
     Ok(())
 }
@@ -268,8 +273,21 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         24,
     )?;
 
-    // Mark colour.
+    // Mark colour: a swatch with the current colour and a button that opens
+    // the colour picker.
     create(instance, owner, "STATIC", "标注颜色", 0, 0, 16, 88, 80, 20)?;
+    create(
+        instance,
+        owner,
+        "STATIC",
+        "",
+        WS_BORDER.0 as i32,
+        ID_MARK_SWATCH,
+        100,
+        86,
+        24,
+        26,
+    )?;
     create(
         instance,
         owner,
@@ -277,9 +295,9 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         "选择颜色...",
         BS_PUSHBUTTON,
         ID_MARK_COLOR,
-        100,
+        130,
         86,
-        120,
+        150,
         26,
     )?;
 
@@ -376,6 +394,18 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         instance,
         owner,
         "BUTTON",
+        "恢复默认",
+        BS_PUSHBUTTON,
+        ID_DEFAULTS,
+        30,
+        306,
+        90,
+        30,
+    )?;
+    create(
+        instance,
+        owner,
+        "BUTTON",
         "确定",
         BS_PUSHBUTTON,
         1,
@@ -429,6 +459,36 @@ unsafe fn fill_controls(owner: HWND) {
             get_child(owner, ID_AUTO_COPY),
             state.settings.auto_copy_on_save,
         );
+
+        // The colour button shows the name of the current colour, so that a
+        // light colour is still readable on a light background.
+        set_text(
+            get_child(owner, ID_MARK_COLOR),
+            &format!("选择颜色...（{}）", color_name(state.settings.mark_color)),
+        );
+    }
+
+    // The swatch is painted with the current colour.
+    update_swatch(owner);
+}
+
+/// Creates the brush that paints the colour swatch.
+unsafe fn update_swatch(window: HWND) {
+    let Some(state) = (unsafe { state_of_mut(window) }) else {
+        return;
+    };
+
+    if !state.swatch_brush.is_invalid() {
+        // SAFETY: the brush is not selected into any device context.
+        let _ = unsafe { DeleteObject(state.swatch_brush.into()) };
+    }
+    // SAFETY: the colour is a valid colour reference.
+    state.swatch_brush = unsafe { CreateSolidBrush(COLORREF(state.settings.mark_color)) };
+
+    let swatch = get_child(window, ID_MARK_SWATCH);
+    if !swatch.is_invalid() {
+        // SAFETY: the control is alive.
+        let _ = unsafe { InvalidateRect(Some(swatch), None, true) };
     }
 }
 
@@ -447,19 +507,28 @@ unsafe extern "system" fn settings_window_proc(
                 ID_MARK_COLOR => unsafe { pick_mark_color(window) },
                 ID_REGION_HOTKEY => unsafe { start_recording(window, ID_REGION_HOTKEY) },
                 ID_ACTIVE_HOTKEY => unsafe { start_recording(window, ID_ACTIVE_HOTKEY) },
+                ID_DEFAULTS => unsafe { restore_defaults(window) },
                 1 => unsafe { apply(window) },
                 2 => unsafe { cancel(window) },
                 _ => {}
             }
             LRESULT(0)
         }
-        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
-            unsafe {
-                *RESULT
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-                PostQuitMessage(0);
+        windows::Win32::UI::WindowsAndMessaging::WM_CTLCOLORSTATIC => {
+            // The colour swatch is painted with the current annotation
+            // colour.
+            let control = HWND(lparam.0 as *mut core::ffi::c_void);
+            if control == get_child(window, ID_MARK_SWATCH) {
+                if let Some(state) = unsafe { state_of(window) } {
+                    if !state.swatch_brush.is_invalid() {
+                        return LRESULT(state.swatch_brush.0 as isize);
+                    }
+                }
             }
+            unsafe { DefWindowProcW(window, message, wparam, lparam) }
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
+            unsafe { PostQuitMessage(0) };
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
@@ -556,25 +625,51 @@ unsafe fn record_hotkey(window: HWND, message: &MSG) {
 
 /// Opens the folder picker for the save directory.
 unsafe fn pick_save_root(window: HWND) {
-    let mut info: BROWSEINFOW = std::mem::zeroed();
-    let title = wide("选择截图保存目录");
-    info.hwndOwner = window;
-    info.lpszTitle = PCWSTR(title.as_ptr());
-    info.ulFlags = BIF_RETURNONLYFSDIRS;
+    // The shell dialog needs COM; the dialog thread initialises it.
+    let file_dialog: IFileDialog = match CoCreateInstance(
+        &FileOpenDialog,
+        None,
+        windows::Win32::System::Com::CLSCTX_INPROC_SERVER,
+    ) {
+        Ok(dialog) => dialog,
+        Err(error) => {
+            eprintln!("[snapall] warning: the folder picker could not be created: {error}");
+            return;
+        }
+    };
 
-    let pidl = SHBrowseForFolderW(&info);
-    if pidl.is_null() {
+    let options = file_dialog.GetOptions().unwrap_or_default();
+    let _ = file_dialog.SetOptions(
+        options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST,
+    );
+
+    // SAFETY: the dialog is owned by this thread.
+    if unsafe { file_dialog.Show(Some(window)) }.is_err() {
+        // The user cancelled the dialog.
         return;
     }
-    let mut path = [0u16; 260];
-    if SHGetPathFromIDListW(pidl, &mut path).as_bool() {
-        let text = wide_to_string(&path);
-        unsafe { set_text(get_child(window, ID_SAVE_ROOT), &text) };
-    }
-    // SAFETY: the item id list came from the shell and is freed with it.
-    unsafe {
-        CoTaskMemFree(Some(pidl as *const core::ffi::c_void));
-    }
+
+    let item = match file_dialog.GetResult() {
+        Ok(item) => item,
+        Err(error) => {
+            eprintln!("[snapall] warning: the folder picker failed: {error}");
+            return;
+        }
+    };
+
+    let path = match unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) } {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!("[snapall] warning: the folder could not be read: {error}");
+            return;
+        }
+    };
+
+    let text = path.to_string().unwrap_or_default();
+    // SAFETY: the shell allocated the string with the task allocator.
+    unsafe { CoTaskMemFree(Some(path.0 as *const core::ffi::c_void)) };
+
+    unsafe { set_text(get_child(window, ID_SAVE_ROOT), &text) };
 }
 
 /// Opens the colour picker for the annotation colour.
@@ -595,6 +690,8 @@ unsafe fn pick_mark_color(window: HWND) {
     // SAFETY: the structure is filled in completely before the call.
     if unsafe { ChooseColorW(&mut chooser) }.as_bool() {
         state.settings.mark_color = chooser.rgbResult.0;
+        unsafe { update_swatch(window) };
+        unsafe { fill_controls(window) };
     }
 }
 
@@ -652,25 +749,67 @@ unsafe fn apply(window: HWND) {
     settings.active_mods = state.active_hotkey.0;
     settings.active_vk = state.active_hotkey.1;
 
+    // The two hotkeys have to be different, otherwise one of them can never
+    // be pressed.
+    if settings.region_vk != 0
+        && settings.region_vk == settings.active_vk
+        && settings.region_mods == settings.active_mods
+    {
+        warn(window, "两个快捷键不能相同。");
+        return;
+    }
+
     if let Err(error) = settings.save() {
         eprintln!("[snapall] warning: the settings could not be saved: {error}");
     }
 
     unsafe {
-        *RESULT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(settings);
+        if let Some(state) = state_of_mut(window) {
+            state.settings = settings;
+            state.accepted = true;
+        }
         PostQuitMessage(0);
     }
 }
 
 /// Closes the dialog without saving.
-unsafe fn cancel(_window: HWND) {
+unsafe fn cancel(window: HWND) {
     unsafe {
-        *RESULT
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        if let Some(state) = state_of_mut(window) {
+            state.accepted = false;
+        }
         PostQuitMessage(0);
+    }
+}
+
+/// Puts the settings back to their defaults.
+unsafe fn restore_defaults(window: HWND) {
+    let Some(state) = (unsafe { state_of_mut(window) }) else {
+        return;
+    };
+
+    let defaults = Settings::default();
+    state.settings.save_root = defaults.save_root;
+    state.settings.jpeg_quality = defaults.jpeg_quality;
+    state.settings.mark_color = defaults.mark_color;
+    state.region_hotkey = (defaults.region_mods, defaults.region_vk);
+    state.active_hotkey = (defaults.active_mods, defaults.active_vk);
+
+    unsafe { fill_controls(window) };
+}
+
+/// Shows a warning to the user.
+fn warn(window: HWND, text: &str) {
+    let text = wide(text);
+    let title = wide("SnapAll");
+    // SAFETY: both buffers are NUL-terminated and outlive the call.
+    unsafe {
+        MessageBoxW(
+            Some(window),
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_OK | MB_ICONWARNING,
+        );
     }
 }
 

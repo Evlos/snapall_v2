@@ -17,11 +17,12 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallWindowProcW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, LoadImageW,
-    PostMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, TrackPopupMenu,
-    TranslateMessage, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING, MSG, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY, WM_LBUTTONDBLCLK,
-    WM_NULL, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW,
+    PostMessageW, PostQuitMessage, PostThreadMessageW, SetForegroundWindow, SetTimer,
+    TrackPopupMenu, TranslateMessage, HICON, IMAGE_ICON, LR_DEFAULTSIZE, MF_SEPARATOR, MF_STRING,
+    MSG, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_HOTKEY,
+    WM_LBUTTONDBLCLK, WM_NULL, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 
 use crate::win::registry::Settings;
@@ -36,6 +37,10 @@ const TRAY_ICON_ID: u32 = 1;
 const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 /// Message that asks the agent to re-register the global hotkeys.
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 2;
+/// Timer that samples the foreground window.
+const TIMER_SAMPLE: usize = 1;
+/// How often the foreground window is sampled, in milliseconds.
+const SAMPLE_INTERVAL_MS: u32 = 400;
 /// Resource id of the embedded application icon.
 const ICON_RESOURCE_ID: usize = 101;
 
@@ -211,6 +216,12 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
 
     register_hotkeys(window);
 
+    // The foreground window is sampled, so that an active-window capture has
+    // a window to take even when the hotkey fired while one of our own
+    // windows was in front.
+    // SAFETY: the window belongs to this thread and is alive.
+    let _ = unsafe { SetTimer(Some(window), TIMER_SAMPLE, SAMPLE_INTERVAL_MS, None) };
+
     loop {
         let mut message = MSG::default();
         // SAFETY: the message structure is a valid out-parameter.
@@ -289,6 +300,15 @@ unsafe extern "system" fn window_proc(
                 WM_RBUTTONUP => show_tray_menu(window),
                 WM_LBUTTONDBLCLK => send_command(AppCommand::Region),
                 _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == TIMER_SAMPLE {
+                // Remember the foreground window, so that a capture still has
+                // one to take when the hotkey fired while one of our own
+                // windows was in front.
+                crate::win::window::sample_foreground_window();
             }
             LRESULT(0)
         }
@@ -463,12 +483,13 @@ fn register_hotkeys(window: HWND) {
 /// Registers the global hotkeys described by the given settings.
 fn register_hotkeys_with(window: HWND, settings: &Settings) {
     if settings.region_vk != 0 {
+        // MOD_NOREPEAT keeps a held key from firing the action repeatedly.
         // SAFETY: the window is valid and the id is unique.
         let result = unsafe {
             RegisterHotKey(
                 Some(window),
                 HOTKEY_REGION,
-                HOT_KEY_MODIFIERS(settings.region_mods),
+                HOT_KEY_MODIFIERS(settings.region_mods | MOD_NOREPEAT.0),
                 settings.region_vk,
             )
         };

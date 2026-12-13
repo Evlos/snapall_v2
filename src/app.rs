@@ -116,11 +116,17 @@ fn capture_region(cx: &mut App) {
 
 /// Captures the window that currently has the focus and saves it right away.
 fn capture_active_window(cx: &mut App) {
-    let Some(hwnd) = crate::win::process::foreground_window() else {
+    // The rules of the original app: the foreground window, but never one of
+    // our own windows, and never a window that cannot be shown.
+    let Some(hwnd) = crate::win::window::resolve_active_window() else {
         eprintln!("[snapall] there is no active window to capture");
         return;
     };
-    let process_name = foreground_process_name().unwrap_or_else(|| "unknown".to_string());
+    // The screenshot is filed under the process of the window that was
+    // captured, not under the process that happens to be in front.
+    let process_name = crate::win::process::process_name_for_window(hwnd)
+        .or_else(foreground_process_name)
+        .unwrap_or_else(|| "unknown".to_string());
 
     let capture = match capture_window(hwnd) {
         Ok(capture) => capture,
@@ -130,7 +136,7 @@ fn capture_active_window(cx: &mut App) {
         }
     };
 
-    save_capture(&capture.image, &process_name);
+    save_capture(&capture, &process_name);
     let _ = cx;
 }
 
@@ -146,23 +152,25 @@ fn capture_full_screen(cx: &mut App) {
         }
     };
 
-    save_capture(&capture.image, &process_name);
+    save_capture(&capture, &process_name);
     let _ = cx;
 }
 
 /// Writes a finished screenshot to disk and publishes it.
-fn save_capture(image: &crate::image::BgraImage, process_name: &str) {
+fn save_capture(capture: &crate::capture::CapturedScreen, process_name: &str) {
     let settings = Settings::load();
 
-    // The toast is placed on the monitor the capture came from.
+    // The toast is placed on the monitor the capture came from, so the
+    // rectangle has to carry the position of the capture in the virtual
+    // screen.
     let screen_rect = RECT {
-        left: 0,
-        top: 0,
-        right: image.width as i32,
-        bottom: image.height as i32,
+        left: capture.origin_x,
+        top: capture.origin_y,
+        right: capture.origin_x + capture.image.width as i32,
+        bottom: capture.origin_y + capture.image.height as i32,
     };
 
-    match publish_image(image, process_name, &settings, screen_rect) {
+    match publish_image(&capture.image, process_name, &settings, screen_rect) {
         Ok(path) => {
             eprintln!("[snapall] saved {}", path.display());
         }

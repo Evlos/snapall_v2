@@ -207,8 +207,10 @@ fn position_toast(window: HWND, screen_rect: RECT) {
             cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
             ..Default::default()
         };
-        let monitor_handle = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-            window,
+        // The toast belongs on the monitor the screenshot came from, not on
+        // the one the toast window happens to be created on.
+        let monitor_handle = windows::Win32::Graphics::Gdi::MonitorFromRect(
+            &screen_rect,
             windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
         );
         if !monitor_handle.is_invalid()

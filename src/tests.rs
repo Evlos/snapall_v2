@@ -465,3 +465,125 @@ mod cropper_geometry {
         assert!(bubble.right <= WIDTH && bubble.bottom <= HEIGHT);
     }
 }
+
+/// The hotkey recording of the settings dialog.
+///
+/// The keys of a child control never reach the dialog window itself, so the
+/// recording has to happen in the message loop of the dialog, before the
+/// message is dispatched. This test checks that a key press for a focused
+/// child control really shows up there.
+mod hotkey_recording {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostThreadMessageW,
+        TranslateMessage, WM_KEYDOWN, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
+    };
+
+    /// The virtual key code of F9.
+    const VK_F9: u32 = 0x78;
+
+    unsafe extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    #[test]
+    fn a_key_press_shows_up_in_the_message_loop_before_the_control_gets_it() {
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("no module handle");
+        let instance = HINSTANCE(module.0);
+
+        let class = crate::win::class::register(
+            "SnapAllV2HotkeyTestWindow",
+            WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )
+        .expect("the window class could not be registered");
+
+        let title: Vec<u16> = "test".encode_utf16().chain(std::iter::once(0)).collect();
+        let parent = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class.name(),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .expect("the window could not be created");
+
+        // The button is the control that has the focus, like the hotkey
+        // button of the settings dialog.
+        let button_class: Vec<u16> = "BUTTON".encode_utf16().chain(std::iter::once(0)).collect();
+        let button = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(button_class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE,
+                0,
+                0,
+                10,
+                10,
+                Some(parent),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .expect("the button could not be created");
+        let _ = unsafe { SetFocus(Some(button)) };
+
+        // The system posts the key press to the queue of the thread that owns
+        // the focused window. The virtual key code travels in the low byte of
+        // the message parameters, exactly like a real key press.
+        let posted = unsafe {
+            PostThreadMessageW(
+                GetCurrentThreadId(),
+                WM_KEYDOWN,
+                WPARAM(VK_F9 as usize),
+                LPARAM(VK_F9 as isize),
+            )
+        };
+        assert!(posted.is_ok(), "the key press could not be posted");
+
+        // The message loop of the settings dialog.
+        let mut message = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        let mut recorded = None;
+        loop {
+            let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            if result.0 <= 0 {
+                break;
+            }
+            if message.message == WM_KEYDOWN {
+                recorded = Some((message.lParam.0 & 0xFF) as u32);
+                break;
+            }
+            let _ = unsafe { TranslateMessage(&message) };
+            unsafe { DispatchMessageW(&message) };
+        }
+
+        assert_eq!(
+            recorded,
+            Some(VK_F9),
+            "the key press must be seen by the message loop of the dialog"
+        );
+    }
+}

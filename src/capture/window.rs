@@ -2,11 +2,11 @@
 
 use crate::capture::screen::virtual_screen_rect;
 use crate::capture::{to_hwnd, CapturedScreen, DibSurface};
+use crate::win::window::window_bounds;
 use anyhow::{bail, Context, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, CAPTUREBLT, SRCCOPY};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
 /// `PW_RENDERFULLCONTENT` is not exported by the `windows` crate, so define it
 /// here. It asks the window to render its full content, including parts that
@@ -21,8 +21,9 @@ const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 pub fn capture_window(hwnd: isize) -> Result<CapturedScreen> {
     let handle = to_hwnd(hwnd);
 
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(handle, &mut rect) }.context("GetWindowRect failed")?;
+    // The visible frame of the window, without the invisible resize border
+    // that `GetWindowRect` reports.
+    let rect = window_bounds(handle).context("the window has no usable rectangle")?;
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {

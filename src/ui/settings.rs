@@ -20,7 +20,7 @@ use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE,
+    GetKeyState, MapVirtualKeyW, SetFocus, MAP_VIRTUAL_KEY_TYPE,
 };
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
@@ -32,8 +32,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_PUSHBUTTON, CW_USEDEFAULT,
     ES_AUTOHSCROLL, ES_NUMBER, GWLP_USERDATA, HMENU, MSG, SW_SHOW, SWP_NOACTIVATE, SWP_NOSIZE,
-    SWP_NOZORDER, WNDCLASSW, WS_CHILD, WS_EX_DLGMODALFRAME, WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP,
-    WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    SWP_NOZORDER, WM_KEYDOWN, WM_SYSKEYDOWN, WNDCLASSW, WS_CHILD, WS_EX_DLGMODALFRAME,
+    WS_EX_TOPMOST, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 /// Class name of the settings window.
@@ -174,6 +174,16 @@ unsafe fn run_inner() -> Result<()> {
         if result.0 <= 0 {
             break;
         }
+
+        // While a hotkey is being recorded, the key press is consumed here
+        // instead of being dispatched. The keys of a child control never reach
+        // the dialog window itself, so the message loop of the dialog is the
+        // only place where they can be picked up.
+        if is_recording(owner) && matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+            unsafe { record_hotkey(owner, &message) };
+            continue;
+        }
+
         let _ = TranslateMessage(&message);
         DispatchMessageW(&message);
     }
@@ -445,17 +455,6 @@ unsafe extern "system" fn settings_window_proc(
             }
             LRESULT(0)
         }
-        windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN => {
-            // While a hotkey is being recorded, the key press is captured
-            // instead of reaching the controls.
-            if let Some(state) = unsafe { state_of(window) } {
-                if state.recording.is_some() {
-                    unsafe { record_hotkey(window, lparam.0 as u32) };
-                    return LRESULT(0);
-                }
-            }
-            unsafe { DefWindowProcW(window, message, wparam, lparam) }
-        }
         windows::Win32::UI::WindowsAndMessaging::WM_CLOSE => {
             unsafe {
                 *RESULT
@@ -478,17 +477,47 @@ unsafe fn start_recording(window: HWND, control: usize) {
     if let Some(state) = unsafe { state_of_mut(window) } {
         state.recording = Some(control);
         unsafe { set_text(get_child(window, control), "按下快捷键...") };
+
+        // The button takes the focus, so that the key press is delivered to
+        // this thread and can be picked up by the message loop.
+        let button = get_child(window, control);
+        if !button.is_invalid() {
+            // SAFETY: the button belongs to this thread and is alive.
+            let _ = unsafe { SetFocus(Some(button)) };
+        }
     }
 }
 
-/// Records the key the user pressed.
-unsafe fn record_hotkey(window: HWND, virtual_key: u32) {
+/// Whether a hotkey is being recorded right now.
+fn is_recording(window: HWND) -> bool {
+    unsafe { state_of(window) }.is_some_and(|state| state.recording.is_some())
+}
+
+/// Records the key of a key message.
+///
+/// The escape key cancels the recording, every other key is the new hotkey.
+unsafe fn record_hotkey(window: HWND, message: &MSG) {
     let Some(state) = (unsafe { state_of_mut(window) }) else {
         return;
     };
     let Some(control) = state.recording else {
         return;
     };
+
+    // The virtual key code is in the low byte of the message parameters.
+    let virtual_key = (message.lParam.0 & 0xFF) as u32;
+
+    if virtual_key == 0x1B {
+        // The escape key cancels the recording.
+        state.recording = None;
+        let hotkey = if control == ID_REGION_HOTKEY {
+            state.region_hotkey
+        } else {
+            state.active_hotkey
+        };
+        unsafe { set_text(get_child(window, control), &format_hotkey(hotkey)) };
+        return;
+    }
 
     // The modifier keys alone are not a hotkey.
     if matches!(virtual_key, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0x14) {

@@ -9,3 +9,4 @@ pub mod elevation;
 pub mod instance;
 pub mod process;
 pub mod registry;
+pub mod window;

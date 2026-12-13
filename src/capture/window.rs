@@ -45,6 +45,27 @@ pub fn capture_window(hwnd: isize) -> Result<CapturedScreen> {
         }
     }
 
+    // ---- second path: ask the compositor for the window's own image ----
+    // PrintWindow renders the window itself, which does not work for DirectX
+    // and other GPU rendered windows: they return a black frame. The Windows
+    // Graphics Capture asks the compositor instead.
+    if crate::capture::wgc::is_supported() {
+        match crate::capture::wgc::capture_window(hwnd) {
+            Ok(image) => {
+                return Ok(CapturedScreen {
+                    image,
+                    origin_x: rect.left,
+                    origin_y: rect.top,
+                });
+            }
+            Err(error) => {
+                eprintln!(
+                    "[snapall] warning: the graphics capture did not work: {error}"
+                );
+            }
+        }
+    }
+
     // ---- fallback: crop the window's visible pixels off the screen ----
     let (screen_left, screen_top, screen_width, screen_height) = virtual_screen_rect();
     let visible = intersect(

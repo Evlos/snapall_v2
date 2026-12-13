@@ -504,7 +504,16 @@ pub struct Cropper {
 }
 
 /// Opens the cropper over the given capture.
-pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
+///
+/// `covers_everything` tells whether the capture holds the whole virtual
+/// screen; if it does not, the cropper says so, because the other monitors
+/// have a different scale factor.
+pub fn open(
+    cx: &mut App,
+    capture: CapturedScreen,
+    process_name: String,
+    covers_everything: bool,
+) {
     let settings = Settings::load();
     let texture = Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_elem(
         image::Frame::new(to_gpu_image(&capture.image)),
@@ -512,7 +521,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
     )));
 
 
-    let cropper = Cropper {
+    let mut cropper = Cropper {
         capture: Arc::new(capture),
         process_name,
         settings,
@@ -546,6 +555,10 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         hint: None,
         previous_foreground: crate::win::process::foreground_window(),
     };
+
+    if !covers_everything {
+        cropper.set_hint("显示器缩放比例不同，区域截图只覆盖主显示器所在的区域。");
+    }
 
     cx.open_window(
         WindowOptions {

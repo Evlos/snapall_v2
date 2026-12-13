@@ -1,9 +1,5 @@
 //! Screen and window capture paths.
 
-// The application shell drives this module; the items are public API of the
-// capture layer and are only unused while that wiring is still landing.
-#![allow(dead_code)]
-
 pub mod screen;
 pub mod wgc;
 pub mod window;
@@ -110,14 +106,6 @@ impl DibSurface {
 
     pub(crate) fn dc(&self) -> HDC {
         self.dc
-    }
-
-    pub(crate) fn width(&self) -> i32 {
-        self.width
-    }
-
-    pub(crate) fn height(&self) -> i32 {
-        self.height
     }
 
     /// Whether every colour channel of every pixel is zero.

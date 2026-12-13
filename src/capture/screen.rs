@@ -69,8 +69,13 @@ unsafe extern "system" fn collect_monitor(
 /// Captures every pixel of the virtual desktop.
 pub fn capture_virtual_screen() -> Result<CapturedScreen> {
     let (left, top, width, height) = virtual_screen_rect();
+    capture_rect(left, top, width, height)
+}
+
+/// Captures a rectangle of the virtual desktop.
+pub fn capture_rect(left: i32, top: i32, width: i32, height: i32) -> Result<CapturedScreen> {
     if width <= 0 || height <= 0 {
-        bail!("virtual screen has no area ({width}x{height})");
+        bail!("the area to capture has no size ({width}x{height})");
     }
 
     let surface = DibSurface::new(width, height)?;
@@ -120,4 +125,119 @@ pub fn capture_virtual_screen() -> Result<CapturedScreen> {
         origin_x: left,
         origin_y: top,
     })
+}
+
+/// The area of the virtual screen whose monitors have the same scale factor
+/// as the primary monitor.
+///
+/// A window that spans monitors with different scale factors cannot show
+/// the screen pixel by pixel: the content is scaled by the scale factor of
+/// the window. The region capture therefore stays inside the area of the
+/// primary scale factor, so that the pixels the user selects are the pixels
+/// that are saved.
+pub fn uniform_scale_rect() -> RECT {
+    {
+        let mut monitors = MONITORS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        monitors.clear();
+    }
+
+    let mut accumulator = RECT::default();
+    // SAFETY: the callback only writes through the pointer we hand it.
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect_monitor_with_dpi),
+            LPARAM(&mut accumulator as *mut RECT as isize),
+        );
+    }
+
+    // The monitors were collected into the shared list of this module.
+    let monitors = MONITORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if monitors.is_empty() {
+        let (left, top, width, height) = virtual_screen_rect();
+        return RECT {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        };
+    }
+
+    // The primary monitor is the one at the origin of the virtual screen.
+    let primary = monitors
+        .iter()
+        .find(|(rect, _)| rect.left <= 0 && rect.top <= 0)
+        .or_else(|| monitors.first())
+        .map(|(_, dpi)| *dpi)
+        .unwrap_or(96);
+
+    let mut area: Option<RECT> = None;
+    for (rect, dpi) in monitors.iter() {
+        if *dpi != primary {
+            continue;
+        }
+        area = Some(match area {
+            None => *rect,
+            Some(current) => RECT {
+                left: current.left.min(rect.left),
+                top: current.top.min(rect.top),
+                right: current.right.max(rect.right),
+                bottom: current.bottom.max(rect.bottom),
+            },
+        });
+    }
+
+    match area {
+        Some(area) => area,
+        None => {
+            let (left, top, width, height) = virtual_screen_rect();
+            RECT {
+                left,
+                top,
+                right: left + width,
+                bottom: top + height,
+            }
+        }
+    }
+}
+
+/// The monitors of the virtual screen, with their scale factor.
+static MONITORS: std::sync::Mutex<Vec<(RECT, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Collects a monitor and its scale factor.
+unsafe extern "system" fn collect_monitor_with_dpi(
+    monitor: HMONITOR,
+    _dc: HDC,
+    _rect: *mut RECT,
+    _data: LPARAM,
+) -> BOOL {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+        return TRUE;
+    }
+
+    let mut dpi_x: u32 = 96;
+    let mut dpi_y: u32 = 96;
+    let _ = unsafe {
+        windows::Win32::UI::HiDpi::GetDpiForMonitor(
+            monitor,
+            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        )
+    };
+
+    let mut monitors = MONITORS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    monitors.push((info.rcMonitor, dpi_x.max(96)));
+    TRUE
 }

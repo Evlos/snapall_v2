@@ -114,11 +114,22 @@ fn dispatch(command: AppCommand, cx: &mut App) {
     }
 }
 
-/// Captures the whole screen and opens the cropper on top of it.
+/// Captures the screen and opens the cropper on top of it.
+///
+/// The capture stays inside the area of the primary scale factor: a window
+/// that spans monitors with different scale factors cannot show the screen
+/// pixel by pixel, and the pixels the user selects have to be the pixels that
+/// are saved.
 fn capture_region(cx: &mut App) {
     let process_name = foreground_process_name().unwrap_or_else(|| "unknown".to_string());
 
-    let capture = match capture_virtual_screen() {
+    let area = crate::capture::screen::uniform_scale_rect();
+    let capture = match crate::capture::screen::capture_rect(
+        area.left,
+        area.top,
+        area.right - area.left,
+        area.bottom - area.top,
+    ) {
         Ok(capture) => capture,
         Err(error) => {
             eprintln!("[snapall] the screen could not be captured: {error}");
@@ -126,7 +137,14 @@ fn capture_region(cx: &mut App) {
         }
     };
 
-    crate::ui::cropper::open(cx, capture, process_name);
+    let (virtual_left, virtual_top, virtual_width, virtual_height) =
+        crate::capture::screen::virtual_screen_rect();
+    let covers_everything = area.left <= virtual_left
+        && area.top <= virtual_top
+        && area.right >= virtual_left + virtual_width
+        && area.bottom >= virtual_top + virtual_height;
+
+    crate::ui::cropper::open(cx, capture, process_name, covers_everything);
 }
 
 /// Captures the window that currently has the focus and saves it right away.

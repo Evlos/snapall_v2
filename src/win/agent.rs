@@ -40,6 +40,8 @@ const TRAY_CALLBACK_MESSAGE: u32 = WM_APP + 1;
 const WM_RELOAD_HOTKEYS: u32 = WM_APP + 2;
 /// Message that asks the running instance to show a balloon.
 const WM_SHOW_BALLOON: u32 = WM_APP + 3;
+/// Message that asks the app to quit.
+const WM_QUIT_APP: u32 = WM_APP + 4;
 /// Timer that samples the foreground window.
 const TIMER_SAMPLE: usize = 1;
 /// How often the foreground window is sampled, in milliseconds.
@@ -317,6 +319,10 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_QUIT_APP => {
+            send_command(AppCommand::Quit);
+            LRESULT(0)
+        }
         WM_SHOW_BALLOON => {
             // Another instance of the app asks for a balloon, for example
             // because it is already running.
@@ -500,6 +506,21 @@ static PENDING_HOTKEYS: Mutex<Option<Settings>> = Mutex::new(None);
 
 /// The text of the balloon the running instance should show.
 static PENDING_BALLOON: Mutex<Option<String>> = Mutex::new(None);
+
+/// Asks the running instance to quit.
+///
+/// The self test uses this to end the overlay mode.
+pub fn quit() {
+    let class = wide(WINDOW_CLASS);
+    // SAFETY: the class name is a NUL-terminated UTF-16 buffer that outlives
+    // the call.
+    let Ok(window) = (unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) }) else {
+        return;
+    };
+    // SAFETY: posting a message to the agent window of the running instance
+    // is safe.
+    let _ = unsafe { PostMessageW(Some(window), WM_QUIT_APP, WPARAM(0), LPARAM(0)) };
+}
 
 /// Shows a balloon on the tray icon of the running instance.
 ///

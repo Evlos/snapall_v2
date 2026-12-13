@@ -40,6 +40,17 @@ impl BgraImage {
         self.width == 0 || self.height == 0
     }
 
+    /// The pixel at `(x, y)`, in BGRA.
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let index = ((y as usize) * self.width as usize + x as usize) * 4;
+        [
+            self.data[index],
+            self.data[index + 1],
+            self.data[index + 2],
+            self.data[index + 3],
+        ]
+    }
+
     /// Sets the pixel at `(x, y)`.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_pixel(&mut self, x: u32, y: u32, bgra: [u8; 4]) {

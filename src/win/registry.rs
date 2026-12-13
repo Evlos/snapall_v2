@@ -8,8 +8,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE};
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
     RRF_RT_REG_DWORD, RRF_RT_REG_SZ, REG_VALUE_TYPE,
 };
 
@@ -346,6 +346,57 @@ fn write_value(name: &str, value_type: REG_VALUE_TYPE, data: &[u8]) -> Result<()
         return Err(anyhow!(
             "could not write the registry value {name} (code {})",
             result.0
+        ));
+    }
+    Ok(())
+}
+
+/// Reads a raw dword value of the settings key.
+///
+/// The self test uses this to look at the values it wrote itself.
+pub fn read_value(name: &str) -> Option<u32> {
+    read_dword(name)
+}
+
+/// Writes a raw dword value into the settings key.
+pub fn write_dword_value(name: &str, value: u32) -> Result<()> {
+    write_dword(name, value)
+}
+
+/// Deletes a value of the settings key.
+///
+/// The self test uses this to pretend that the app runs for the first time.
+pub fn delete_value(name: &str) -> Result<()> {
+    let subkey = wide(REG_SUBKEY);
+    let value_name = wide(name);
+
+    let mut key = HKEY::default();
+    // SAFETY: `key` is a valid out-parameter for the whole call.
+    let mut status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut key,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "could not open HKCU\\{REG_SUBKEY} (code {})",
+            status.0
+        ));
+    }
+
+    // SAFETY: the key is open and the value name is a valid buffer.
+    status = unsafe { RegDeleteValueW(key, PCWSTR(value_name.as_ptr())) };
+    // SAFETY: the key was opened by this function.
+    let _ = unsafe { RegCloseKey(key) };
+
+    if status != ERROR_SUCCESS {
+        return Err(anyhow!(
+            "could not delete the registry value {name} (code {})",
+            status.0
         ));
     }
     Ok(())

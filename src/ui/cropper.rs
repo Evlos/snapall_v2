@@ -501,9 +501,82 @@ struct DragState {
 
 /// A snapshot of the undoable state.
 #[derive(Clone, Debug, PartialEq)]
-struct Snapshot {
-    region: Option<CropRegion>,
-    marks: Vec<Mark>,
+pub struct Snapshot {
+    /// The selection at that moment.
+    pub region: Option<CropRegion>,
+    /// The annotations at that moment.
+    pub marks: Vec<Mark>,
+}
+
+/// The undo history of the cropper.
+///
+/// The history is a list of snapshots with a cursor. The selection and the
+/// annotations live on the same timeline, so that one `Ctrl+Z` walks through
+/// both of them.
+#[derive(Clone, Debug)]
+pub struct History {
+    states: Vec<Snapshot>,
+    index: usize,
+}
+
+impl History {
+    /// A history that holds the empty state.
+    pub fn new() -> Self {
+        Self {
+            states: vec![Snapshot {
+                region: None,
+                marks: Vec::new(),
+            }],
+            index: 0,
+        }
+    }
+
+    /// Pushes the state, unless it is the one that is current already.
+    ///
+    /// A step that does not change anything is not a step: a click without a
+    /// drag would otherwise fill the history with states that undo to
+    /// themselves.
+    pub fn push(&mut self, snapshot: Snapshot) {
+        if self.states.get(self.index) == Some(&snapshot) {
+            return;
+        }
+        self.states.truncate(self.index + 1);
+        self.states.push(snapshot);
+        self.index = self.states.len() - 1;
+    }
+
+    /// Whether there is a step to undo.
+    pub fn can_undo(&self) -> bool {
+        self.index > 0
+    }
+
+    /// Whether there is a step to redo.
+    pub fn can_redo(&self) -> bool {
+        self.index + 1 < self.states.len()
+    }
+
+    /// The state that is one step back.
+    pub fn undo(&mut self) -> Option<&Snapshot> {
+        if !self.can_undo() {
+            return None;
+        }
+        self.index -= 1;
+        self.states.get(self.index)
+    }
+
+    /// The state that is one step forward.
+    pub fn redo(&mut self) -> Option<&Snapshot> {
+        if !self.can_redo() {
+            return None;
+        }
+        self.index += 1;
+        self.states.get(self.index)
+    }
+
+    /// The state that is current.
+    pub fn current(&self) -> &Snapshot {
+        &self.states[self.index]
+    }
 }
 
 /// What the picker found under the mouse.
@@ -564,9 +637,7 @@ pub struct Cropper {
     /// The annotation being drawn right now.
     preview: Option<Mark>,
     /// The undo history.
-    history: Vec<Snapshot>,
-    /// The position in the undo history that the current state occupies.
-    history_index: usize,
+    history: History,
     /// The active tool.
     tool: Tool,
     /// The ongoing drag.
@@ -604,6 +675,29 @@ pub struct Cropper {
     last_pick_point: Option<(i32, i32)>,
 }
 
+/// The handle of the cropper window, so that it can be closed from another
+/// thread.
+static CROP_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Closes the cropper window.
+///
+/// The self test uses this to close the example after a while.
+pub fn close_window() {
+    let hwnd = CROP_WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+    if hwnd == 0 {
+        return;
+    }
+    // SAFETY: the handle comes from the window that owns it.
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+            Some(windows::Win32::Foundation::HWND(hwnd as *mut core::ffi::c_void)),
+            windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+            windows::Win32::Foundation::WPARAM(0),
+            windows::Win32::Foundation::LPARAM(0),
+        );
+    }
+}
+
 /// Opens the cropper over the given capture.
 ///
 /// `covers_everything` tells whether the capture holds the whole virtual
@@ -614,6 +708,49 @@ pub fn open(
     capture: CapturedScreen,
     process_name: String,
     covers_everything: bool,
+) {
+    open_inner(cx, capture, process_name, covers_everything, None)
+}
+
+/// Opens the cropper with an example selection, for the eye.
+///
+/// The self test uses this to show what the cropper looks like.
+pub fn open_example(cx: &mut App, capture: CapturedScreen, process_name: String) {
+    open_inner(cx, capture, process_name, true, Some(example()))
+}
+
+/// An example selection with two annotations.
+fn example() -> (CropRegion, Vec<Mark>) {
+    let region = CropRegion {
+        left: 200,
+        top: 150,
+        right: 700,
+        bottom: 500,
+    };
+    let marks = vec![
+        Mark {
+            kind: MarkKind::Arrow,
+            a: (250.0, 200.0),
+            b: (450.0, 320.0),
+            color: 0x0000_00FF,
+        },
+        Mark {
+            kind: MarkKind::Rect,
+            a: (500.0, 200.0),
+            b: (650.0, 300.0),
+            color: 0x0000_00FF,
+        },
+    ];
+    (region, marks)
+}
+
+/// Opens the cropper, with an optional example selection.
+fn open_inner(
+    cx: &mut App,
+    capture: CapturedScreen,
+    process_name: String,
+    covers_everything: bool,
+    example: Option<(CropRegion, Vec<Mark>)>,
 ) {
     let settings = Settings::load();
     let texture = Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_elem(
@@ -632,11 +769,7 @@ pub fn open(
         preview: None,
         // The history starts with the empty state, so that the very first
         // step can be undone as well.
-        history: vec![Snapshot {
-            region: None,
-            marks: Vec::new(),
-        }],
-        history_index: 0,
+        history: History::new(),
         tool: Tool::Select,
         drag: DragState {
             mode: DragMode::None,
@@ -663,6 +796,12 @@ pub fn open(
 
     if !covers_everything {
         cropper.set_hint("显示器缩放比例不同，区域截图只覆盖主显示器所在的区域。");
+    }
+
+    if let Some((region, marks)) = example {
+        cropper.region = Some(region);
+        cropper.marks = marks;
+        cropper.push_history();
     }
 
     cx.open_window(
@@ -728,54 +867,34 @@ impl Cropper {
     }
 
     /// Pushes the current state onto the undo history.
-    ///
-    /// A step that does not change anything is not a step: a click without a
-    /// drag would otherwise fill the history with states that undo to
-    /// themselves, and `Ctrl+Z` would have to be pressed for nothing.
     fn push_history(&mut self) {
-        let snapshot = Snapshot {
+        self.history.push(Snapshot {
             region: self.region,
             marks: self.marks.clone(),
-        };
-        if self.history.get(self.history_index) == Some(&snapshot) {
-            return;
-        }
-
-        // The history holds the states; `history_index` points at the current
-        // one. Everything after it is dropped, the same way the original's
-        // history does.
-        self.history.truncate(self.history_index + 1);
-        self.history.push(snapshot);
-        self.history_index = self.history.len() - 1;
+        });
     }
 
     fn can_undo(&self) -> bool {
-        self.history_index > 0
+        self.history.can_undo()
     }
 
     fn can_redo(&self) -> bool {
-        self.history_index + 1 < self.history.len()
+        self.history.can_redo()
     }
 
-    /// Restores the state at `index` in the undo history.
-    fn restore(&mut self, index: usize) {
-        let Some(snapshot) = self.history.get(index) else {
-            return;
-        };
-        self.region = snapshot.region;
-        self.marks = snapshot.marks.clone();
-        self.history_index = index;
-    }
-
+    /// Steps one step back in the history.
     fn undo(&mut self) {
-        if self.can_undo() {
-            self.restore(self.history_index - 1);
-            }
+        if let Some(snapshot) = self.history.undo() {
+            self.region = snapshot.region;
+            self.marks = snapshot.marks.clone();
+        }
     }
 
+    /// Steps one step forward in the history.
     fn redo(&mut self) {
-        if self.can_redo() {
-            self.restore(self.history_index + 1);
+        if let Some(snapshot) = self.history.redo() {
+            self.region = snapshot.region;
+            self.marks = snapshot.marks.clone();
         }
     }
 
@@ -1750,6 +1869,7 @@ impl Cropper {
         let Some(hwnd) = window_handle(window) else {
             return;
         };
+        CROP_WINDOW.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
 
         let (left, top, width, height) = crate::capture::screen::virtual_screen_rect();
 

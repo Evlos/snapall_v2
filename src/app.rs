@@ -83,6 +83,12 @@ pub fn run() -> Result<()> {
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            // The overlay mode of the self test opens the cropper with an
+            // example selection, so that the result can be looked at.
+            if crate::selftest::mode() == Some(crate::selftest::Mode::Overlay) {
+                open_example(cx);
+            }
+
             // The commands arrive on the agent thread; hop them onto the GPUI
             // thread so that the windows are opened there.
             let receiver = receiver.clone();
@@ -112,6 +118,28 @@ fn dispatch(command: AppCommand, cx: &mut App) {
         AppCommand::Settings => open_settings(cx),
         AppCommand::Quit => quit(cx),
     }
+}
+
+/// Opens the cropper with an example selection, for the self test.
+fn open_example(cx: &mut App) {
+    let capture = match crate::capture::screen::capture_virtual_screen() {
+        Ok(capture) => capture,
+        Err(error) => {
+            eprintln!("[snapall] the screen could not be captured: {error}");
+            return;
+        }
+    };
+
+    crate::ui::cropper::open_example(cx, capture, "selftest".to_string());
+
+    // The example closes itself after a while, and the app quits afterwards.
+    let duration = crate::selftest::overlay_duration();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(duration));
+        crate::ui::cropper::close_window();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        crate::win::agent::quit();
+    });
 }
 
 /// Captures the screen and opens the cropper on top of it.

@@ -4183,7 +4183,6 @@ dependencies = [
  "anyhow",
  "async-channel",
  "embed-resource",
- "futures",
  "gpui",
  "gpui_platform",
  "image",

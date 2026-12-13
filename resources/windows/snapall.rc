@@ -1,3 +1,35 @@
+// The resources of the application.
+//
+// The manifest is not here: gpui embeds one (asInvoker, PerMonitorV2 and
+// Common Controls v6), and a second RT_MANIFEST would collide with it.
+
+#pragma code_page(65001)
+
 #define IDI_APPICON 101
 
 IDI_APPICON ICON "appicon.ico"
+
+1 VERSIONINFO
+FILEVERSION    0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS         0x4L
+FILETYPE       0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404b0"
+        BEGIN
+            VALUE "CompanyName",      "SnapAll\0"
+            VALUE "FileDescription",  "SnapAll 截图工具\0"
+            VALUE "FileVersion",      "0.1.0\0"
+            VALUE "InternalName",     "snapall_v2\0"
+            VALUE "OriginalFilename", "snapall_v2.exe\0"
+            VALUE "ProductName",      "SnapAll\0"
+            VALUE "ProductVersion",   "0.1.0\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END

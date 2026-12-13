@@ -883,3 +883,105 @@ mod recognition {
         assert_eq!(subtract(screen, hole), vec![screen]);
     }
 }
+
+/// The names of the files and the hotkeys.
+mod naming {
+    use crate::save::{save_dir_for, timestamp_name, unique_path};
+    use crate::ui::cropper::{button_at, handle_at, CropRegion, Handle, ToolButton};
+    use crate::win::registry::{format_hotkey, key_name, MOD_ALT, MOD_SHIFT};
+
+    #[test]
+    fn a_file_name_gets_a_number_when_it_exists() {
+        let directory = std::env::temp_dir().join("snapall-v2-unique-test");
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("the directory could not be created");
+
+        let first = unique_path(&directory, "shot", "jpg");
+        assert_eq!(first.file_name().unwrap(), "shot.jpg");
+
+        std::fs::write(&first, b"x").expect("the file could not be written");
+        let second = unique_path(&directory, "shot", "jpg");
+        assert_eq!(second.file_name().unwrap(), "shot_1.jpg");
+
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn the_process_name_becomes_a_folder() {
+        let directory = save_dir_for("E:\\Screenshots\\snapall", "notepad", true);
+        assert_eq!(directory.to_string_lossy(), "E:\\Screenshots\\snapall\\notepad");
+
+        // Without the folder, the name is not used.
+        let directory = save_dir_for("E:\\Screenshots\\snapall", "notepad", false);
+        assert_eq!(directory.to_string_lossy(), "E:\\Screenshots\\snapall");
+
+        // An unknown process is not a folder either.
+        let directory = save_dir_for("E:\\Screenshots\\snapall", "unknown", true);
+        assert_eq!(directory.to_string_lossy(), "E:\\Screenshots\\snapall");
+    }
+
+    #[test]
+    fn the_file_name_has_the_time_in_it() {
+        let name = timestamp_name();
+        assert_eq!(name.len(), "2026-12-13_16-25-51".len());
+        assert!(name.contains('_'));
+    }
+
+    #[test]
+    fn a_hotkey_is_shown_with_its_modifiers() {
+        assert_eq!(format_hotkey((MOD_ALT | MOD_SHIFT, u32::from(b'F'))), "Alt+Shift+F");
+        assert_eq!(format_hotkey((0, 0x2C)), "PrintScreen");
+        assert_eq!(format_hotkey((0, 0)), "未设置");
+    }
+
+    #[test]
+    fn the_name_of_a_key_does_not_depend_on_the_layout() {
+        assert_eq!(key_name(u32::from(b'F')), "F");
+        assert_eq!(key_name(0x2C), "PrintScreen");
+        assert_eq!(key_name(0x78), "F9");
+        assert_eq!(key_name(0x20), "Space");
+    }
+
+    #[test]
+    fn the_handles_have_the_priority_over_the_toolbar() {
+        let selection = CropRegion {
+            left: 100,
+            top: 100,
+            right: 200,
+            bottom: 200,
+        };
+
+        // The corner of the selection.
+        assert_eq!(handle_at(Some(selection), (100, 100)), Some(Handle::TopLeft));
+        // The middle of an edge.
+        assert_eq!(handle_at(Some(selection), (150, 100)), Some(Handle::Top));
+        // Somewhere else there is no handle.
+        assert_eq!(handle_at(Some(selection), (150, 150)), None);
+        assert_eq!(handle_at(None, (150, 150)), None);
+    }
+
+    #[test]
+    fn the_toolbar_buttons_are_found() {
+        let toolbar = CropRegion {
+            left: 210,
+            top: 210,
+            right: 582,
+            bottom: 262,
+        };
+
+        // The first button.
+        assert_eq!(
+            button_at(toolbar, (220, 220)),
+            Some(ToolButton::Color),
+            "the first button is the colour"
+        );
+        // The last button.
+        assert_eq!(
+            button_at(toolbar, (560, 240)),
+            Some(ToolButton::Cancel),
+            "the last button is cancel"
+        );
+        // Outside of the toolbar there is no button.
+        assert_eq!(button_at(toolbar, (100, 100)), None);
+    }
+}

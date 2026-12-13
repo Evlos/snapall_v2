@@ -81,6 +81,67 @@ impl CropRegion {
     }
 }
 
+/// The anchor point of a handle, in capture-local device pixels.
+fn handle_anchor(region: &CropRegion, handle: Handle) -> (i32, i32) {
+    let cx = (region.left + region.right) / 2;
+    let cy = (region.top + region.bottom) / 2;
+    match handle {
+        Handle::TopLeft => (region.left, region.top),
+        Handle::Top => (cx, region.top),
+        Handle::TopRight => (region.right, region.top),
+        Handle::Right => (region.right, cy),
+        Handle::BottomRight => (region.right, region.bottom),
+        Handle::Bottom => (cx, region.bottom),
+        Handle::BottomLeft => (region.left, region.bottom),
+        Handle::Left => (region.left, cy),
+    }
+}
+
+/// The handle that is under the point, if there is one.
+///
+/// The corners are tested first, so that a narrow selection does not pick an
+/// edge handle by mistake.
+pub fn handle_at(region: Option<CropRegion>, point: (i32, i32)) -> Option<Handle> {
+    let region = region?;
+
+    for handle in [
+        Handle::TopLeft,
+        Handle::TopRight,
+        Handle::BottomRight,
+        Handle::BottomLeft,
+    ] {
+        let anchor = handle_anchor(&region, handle);
+        if (point.0 - anchor.0).abs() <= HANDLE_HIT && (point.1 - anchor.1).abs() <= HANDLE_HIT {
+            return Some(handle);
+        }
+    }
+    for handle in [Handle::Top, Handle::Right, Handle::Bottom, Handle::Left] {
+        let anchor = handle_anchor(&region, handle);
+        if (point.0 - anchor.0).abs() <= HANDLE_HIT && (point.1 - anchor.1).abs() <= HANDLE_HIT {
+            return Some(handle);
+        }
+    }
+    None
+}
+
+/// The toolbar button that is under the point, if there is one.
+pub fn button_at(toolbar: CropRegion, point: (i32, i32)) -> Option<ToolButton> {
+    for (index, button) in BUTTONS.iter().enumerate() {
+        let x = toolbar.left + TB_PAD + index as i32 * (BTN_SIZE + BTN_GAP);
+        let y = toolbar.top + TB_PAD;
+        let rect = CropRegion {
+            left: x,
+            top: y,
+            right: x + BTN_SIZE,
+            bottom: y + BTN_SIZE,
+        };
+        if rect.contains(point.0, point.1) {
+            return Some(*button);
+        }
+    }
+    None
+}
+
 /// Whether the two rectangles overlap.
 fn intersects(a: CropRegion, b: CropRegion) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
@@ -908,48 +969,14 @@ impl Cropper {
         })
     }
 
-    /// The anchor point of a handle, in capture-local device pixels.
-    fn handle_anchor(&self, region: &CropRegion, handle: Handle) -> (i32, i32) {
-        let cx = (region.left + region.right) / 2;
-        let cy = (region.top + region.bottom) / 2;
-        match handle {
-            Handle::TopLeft => (region.left, region.top),
-            Handle::Top => (cx, region.top),
-            Handle::TopRight => (region.right, region.top),
-            Handle::Right => (region.right, cy),
-            Handle::BottomRight => (region.right, region.bottom),
-            Handle::Bottom => (cx, region.bottom),
-            Handle::BottomLeft => (region.left, region.bottom),
-            Handle::Left => (region.left, cy),
-        }
-    }
+
 
     /// Finds the handle under the given device-pixel point.
     fn hit_handle(&self, point: (i32, i32)) -> Option<Handle> {
-        let region = self.region?;
         if self.tool != Tool::Select {
             return None;
         }
-        // The corners are tested first, so that a narrow selection does not
-        // pick the edge handles by mistake.
-        for handle in [
-            Handle::TopLeft,
-            Handle::TopRight,
-            Handle::BottomRight,
-            Handle::BottomLeft,
-        ] {
-            let anchor = self.handle_anchor(&region, handle);
-            if (point.0 - anchor.0).abs() <= HANDLE_HIT && (point.1 - anchor.1).abs() <= HANDLE_HIT {
-                return Some(handle);
-            }
-        }
-        for handle in [Handle::Top, Handle::Right, Handle::Bottom, Handle::Left] {
-            let anchor = self.handle_anchor(&region, handle);
-            if (point.0 - anchor.0).abs() <= HANDLE_HIT && (point.1 - anchor.1).abs() <= HANDLE_HIT {
-                return Some(handle);
-            }
-        }
-        None
+        handle_at(self.region, point)
     }
 
     /// The panel rectangle of the toolbar, in capture-local device pixels.
@@ -1008,12 +1035,7 @@ impl Cropper {
 
     /// The toolbar button under the given device-pixel point.
     fn hit_button(&self, point: (i32, i32)) -> Option<ToolButton> {
-        for (index, button) in BUTTONS.iter().enumerate() {
-            if self.button_rect(index).contains(point.0, point.1) {
-                return Some(*button);
-            }
-        }
-        None
+        button_at(self.toolbar_rect(), point)
     }
 
     /// Renders the selection with the annotations on top.
@@ -1914,7 +1936,6 @@ fn window_handle(window: &Window) -> Option<isize> {
 
 /// Paints the cropper's scene: the veil, the selection, the annotations and
 /// the toolbar.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn paint_scene(
     window: &mut Window,

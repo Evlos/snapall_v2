@@ -549,7 +549,7 @@ fn window() -> i32 {
         return 4;
     };
 
-    let capture = match capture_window(hwnd) {
+    let capture = match capture_window(hwnd, false) {
         Ok(capture) => capture,
         Err(error) => {
             println!("SELFTEST FAIL reason=capture-failed detail={error}");
@@ -557,6 +557,25 @@ fn window() -> i32 {
             return 4;
         }
     };
+
+    // Without the title bar and the frame the picture is smaller.
+    let client = match capture_window(hwnd, true) {
+        Ok(capture) => capture,
+        Err(error) => {
+            println!("SELFTEST FAIL reason=capture-failed detail={error}");
+            crate::selftest_window::destroy_test_window(hwnd);
+            return 4;
+        }
+    };
+    report.check_value(
+        "the-client-area-is-smaller",
+        client.image.width < capture.image.width
+            && client.image.height < capture.image.height,
+        format!(
+            "with-frame={}x{} without-frame={}x{}",
+            capture.image.width, capture.image.height, client.image.width, client.image.height
+        ),
+    );
 
     report.check_value(
         "the-window-has-the-right-size",

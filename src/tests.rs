@@ -1218,3 +1218,106 @@ mod picker {
         );
     }
 }
+
+/// The settings.
+mod settings {
+    use crate::win::registry::Settings;
+
+    #[test]
+    fn the_title_bar_is_left_out_by_default() {
+        // The window capture leaves the title bar and the frame out unless
+        // the user says otherwise.
+        assert!(Settings::default().exclude_frame);
+    }
+
+    #[test]
+    fn the_settings_have_the_usual_defaults() {
+        let settings = Settings::default();
+        assert_eq!(settings.save_root, r"E:\Screenshots\snapall");
+        assert_eq!(settings.jpeg_quality, 85);
+        assert_eq!(settings.mark_color, 0x0000_00FF);
+        assert_eq!(settings.region_mods, 0x0001 | 0x0004);
+        assert_eq!(settings.region_vk, u32::from(b'F'));
+        assert_eq!(settings.active_vk, 0x2C);
+        assert!(settings.use_process_folder);
+        assert!(settings.elevate);
+        assert!(settings.auto_copy_on_save);
+    }
+}
+
+/// The capture of a window.
+mod window_capture {
+    use crate::capture::window::capture_window;
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, WNDCLASSW, WS_CAPTION, WS_OVERLAPPED, WS_VISIBLE,
+    };
+
+    unsafe extern "system" fn window_proc(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(window, message, wparam, lparam) }
+    }
+
+    /// A window with a title bar, like every normal window.
+    fn window_with_a_title_bar() -> Option<isize> {
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+        let instance = HINSTANCE(module.0);
+
+        let class = crate::win::class::register(
+            "SnapAllV2FrameTestWindow",
+            WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class.name(),
+                PCWSTR::null(),
+                WS_OVERLAPPED | WS_CAPTION | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+
+        Some(window.0 as isize)
+    }
+
+    #[test]
+    fn the_capture_can_leave_the_title_bar_out() {
+        let Some(hwnd) = window_with_a_title_bar() else {
+            panic!("the test window could not be created");
+        };
+
+        let with_frame = capture_window(hwnd, false).expect("the window was not captured");
+        let without_frame = capture_window(hwnd, true).expect("the window was not captured");
+
+        // Without the title bar and the frame the picture is smaller.
+        assert!(
+            without_frame.image.width < with_frame.image.width
+                && without_frame.image.height < with_frame.image.height,
+            "with frame: {}x{}, without frame: {}x{}",
+            with_frame.image.width,
+            with_frame.image.height,
+            without_frame.image.width,
+            without_frame.image.height
+        );
+    }
+}

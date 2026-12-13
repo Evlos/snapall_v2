@@ -54,6 +54,7 @@ const ID_PROCESS_FOLDER: usize = 106;
 const ID_ELEVATE: usize = 107;
 const ID_AUTO_COPY: usize = 108;
 const ID_DEFAULTS: usize = 109;
+const ID_EXCLUDE_FRAME: usize = 111;
 const ID_MARK_SWATCH: usize = 110;
 
 /// The state of the settings window.
@@ -141,7 +142,7 @@ unsafe fn run_inner(sender: async_channel::Sender<Option<Settings>>) -> Result<(
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         460,
-        400,
+        430,
         None,
         None,
         Some(instance),
@@ -388,6 +389,18 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         240,
         22,
     )?;
+    create(
+        instance,
+        owner,
+        "BUTTON",
+        "截图不含标题栏和边框",
+        BS_AUTOCHECKBOX,
+        ID_EXCLUDE_FRAME,
+        16,
+        290,
+        260,
+        22,
+    )?;
 
     // Buttons.
     create(
@@ -398,7 +411,7 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         BS_PUSHBUTTON,
         ID_DEFAULTS,
         30,
-        306,
+        336,
         90,
         30,
     )?;
@@ -422,7 +435,7 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         BS_PUSHBUTTON,
         2,
         350,
-        306,
+        336,
         90,
         30,
     )?;
@@ -458,6 +471,10 @@ unsafe fn fill_controls(owner: HWND) {
         set_check(
             get_child(owner, ID_AUTO_COPY),
             state.settings.auto_copy_on_save,
+        );
+        set_check(
+            get_child(owner, ID_EXCLUDE_FRAME),
+            state.settings.exclude_frame,
         );
 
         // The colour button shows the name of the current colour, so that a
@@ -744,6 +761,7 @@ unsafe fn apply(window: HWND) {
     settings.use_process_folder = unsafe { check_of(get_child(window, ID_PROCESS_FOLDER)) };
     settings.elevate = unsafe { check_of(get_child(window, ID_ELEVATE)) };
     settings.auto_copy_on_save = unsafe { check_of(get_child(window, ID_AUTO_COPY)) };
+    settings.exclude_frame = unsafe { check_of(get_child(window, ID_EXCLUDE_FRAME)) };
 
     settings.region_mods = state.region_hotkey.0;
     settings.region_vk = state.region_hotkey.1;

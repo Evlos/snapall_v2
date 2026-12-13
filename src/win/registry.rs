@@ -50,6 +50,8 @@ pub struct Settings {
     pub elevate: bool,
     /// Whether saving a screenshot also copies it to the clipboard.
     pub auto_copy_on_save: bool,
+    /// Whether the capture of a window leaves out its title bar and frame.
+    pub exclude_frame: bool,
 }
 
 impl Default for Settings {
@@ -65,6 +67,7 @@ impl Default for Settings {
             use_process_folder: true,
             elevate: true,
             auto_copy_on_save: true,
+            exclude_frame: true,
         }
     }
 }
@@ -108,6 +111,9 @@ impl Settings {
         if let Some(value) = read_dword("AutoCopyOnSave") {
             settings.auto_copy_on_save = value != 0;
         }
+        if let Some(value) = read_dword("ExcludeFrame") {
+            settings.exclude_frame = value != 0;
+        }
         if let Some(value) = read_string("SaveRoot") {
             if !value.is_empty() {
                 settings.save_root = value;
@@ -134,6 +140,7 @@ impl Settings {
         )?;
         write_dword("Elevate", u32::from(self.elevate))?;
         write_dword("AutoCopyOnSave", u32::from(self.auto_copy_on_save))?;
+        write_dword("ExcludeFrame", u32::from(self.exclude_frame))?;
         write_string("SaveRoot", &self.save_root)?;
         Ok(())
     }

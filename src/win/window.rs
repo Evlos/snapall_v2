@@ -11,13 +11,15 @@
 
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicIsize, Ordering};
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{
     DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetClientRect, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
 };
 
 /// The last foreground window that belonged to another process.
@@ -97,6 +99,35 @@ pub fn window_bounds(hwnd: HWND) -> Option<RECT> {
         return Some(rect);
     }
     None
+}
+
+/// The client area of the window, in screen pixels.
+///
+/// The client area is the part of the window without the title bar and the
+/// frame: it is what the program itself draws into.
+pub fn client_bounds(hwnd: HWND) -> Option<RECT> {
+    let mut client = RECT::default();
+    // SAFETY: the rectangle is a valid out-parameter.
+    if !unsafe { GetClientRect(hwnd, &mut client) }.is_ok() {
+        return None;
+    }
+
+    // The client area starts at its own origin, which has to be turned into
+    // screen coordinates.
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: the point is a valid out-parameter.
+    if !unsafe { ClientToScreen(hwnd, &mut origin) }.as_bool() {
+        return None;
+    }
+
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    Some(RECT {
+        left: origin.x,
+        top: origin.y,
+        right: origin.x + width,
+        bottom: origin.y + height,
+    })
 }
 
 /// Whether the window can be screenshotted.

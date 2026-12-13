@@ -189,7 +189,8 @@ fn capture_active_window(cx: &mut App) {
         .or_else(foreground_process_name)
         .unwrap_or_else(|| "unknown".to_string());
 
-    let capture = match capture_window(hwnd) {
+    let settings = Settings::load();
+    let capture = match capture_window(hwnd, settings.exclude_frame) {
         Ok(capture) => capture,
         Err(error) => {
             eprintln!("[snapall] the active window could not be captured: {error}");

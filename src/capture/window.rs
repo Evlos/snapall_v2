@@ -2,8 +2,8 @@
 
 use crate::capture::screen::virtual_screen_rect;
 use crate::capture::{to_hwnd, CapturedScreen, DibSurface};
-use crate::win::window::window_bounds;
-use anyhow::{bail, Context, Result};
+use crate::win::window::{client_bounds, window_bounds};
+use anyhow::{bail, Result};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{BitBlt, GetDC, ReleaseDC, CAPTUREBLT, SRCCOPY};
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
@@ -13,28 +13,57 @@ use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 /// are not visible on screen.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
+/// `PW_CLIENTONLY` is not exported either: it asks the window to render only
+/// its client area, without the title bar and the frame.
+const PW_CLIENTONLY: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(1);
+
 /// Captures the window identified by the raw `HWND` value.
+///
+/// `exclude_frame` leaves the title bar and the frame of the window out of
+/// the picture: only the client area, the part the program draws into, is
+/// captured.
 ///
 /// Falls back to cropping the on-screen pixels when `PrintWindow` yields an
 /// empty (all-black) frame, which is what happens for most DirectX and
 /// self-drawn windows.
-pub fn capture_window(hwnd: isize) -> Result<CapturedScreen> {
+pub fn capture_window(hwnd: isize, exclude_frame: bool) -> Result<CapturedScreen> {
     let handle = to_hwnd(hwnd);
 
     // The visible frame of the window, without the invisible resize border
-    // that `GetWindowRect` reports.
-    let rect = window_bounds(handle).context("the window has no usable rectangle")?;
+    // that `GetWindowRect` reports. With the frame excluded, the client area
+    // is taken instead.
+    let frame = window_bounds(handle);
+    let (rect, flags) = if exclude_frame {
+        match client_bounds(handle).or(frame) {
+            Some(rect) => (rect, PW_CLIENTONLY),
+            None => bail!("the window has no usable rectangle"),
+        }
+    } else {
+        match frame {
+            Some(rect) => (rect, PW_RENDERFULLCONTENT),
+            None => bail!("the window has no usable rectangle"),
+        }
+    };
+
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     if width <= 0 || height <= 0 {
         bail!("window has an empty rectangle (minimised or zero-sized)");
     }
 
+    // The fallback asks for the full content as well: some windows only
+    // render it that way.
+    let fallback = if exclude_frame {
+        PRINT_WINDOW_FLAGS(PW_CLIENTONLY.0 | PW_RENDERFULLCONTENT.0)
+    } else {
+        PRINT_WINDOW_FLAGS(0)
+    };
+
     // ---- primary path: let the window draw itself into our DC ----
     {
         let surface = DibSurface::new(width, height)?;
-        let printed = unsafe { PrintWindow(handle, surface.dc(), PW_RENDERFULLCONTENT) }.as_bool()
-            || unsafe { PrintWindow(handle, surface.dc(), PRINT_WINDOW_FLAGS(0)) }.as_bool();
+        let printed = unsafe { PrintWindow(handle, surface.dc(), flags) }.as_bool()
+            || unsafe { PrintWindow(handle, surface.dc(), fallback) }.as_bool();
 
         if printed && !surface.is_all_black() {
             return Ok(CapturedScreen {

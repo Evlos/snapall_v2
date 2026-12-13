@@ -28,6 +28,7 @@ use gpui::{
     WindowBounds, WindowKind, WindowOptions, div, px,
 };
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_TOPMOST,
@@ -79,6 +80,252 @@ impl CropRegion {
     }
 }
 
+/// Whether the two rectangles overlap.
+fn intersects(a: CropRegion, b: CropRegion) -> bool {
+    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// Clamps the region into the bounds of the capture.
+///
+/// A selection may never leave the captured screen: a region outside of it
+/// cannot be rendered, and the original app clamps it as well.
+pub fn clamp_region(region: CropRegion, width: i32, height: i32) -> CropRegion {
+    let mut clamped = region;
+    clamped.left = clamped.left.clamp(0, width);
+    clamped.right = clamped.right.clamp(0, width);
+    clamped.top = clamped.top.clamp(0, height);
+    clamped.bottom = clamped.bottom.clamp(0, height);
+    if clamped.right < clamped.left {
+        clamped.right = clamped.left;
+    }
+    if clamped.bottom < clamped.top {
+        clamped.bottom = clamped.top;
+    }
+    clamped
+}
+
+/// Grows the region until it is at least [`MIN_CROP_SIZE`] wide and tall.
+///
+/// The region grows towards the inside of the capture, so that it stays where
+/// the user dragged it.
+pub fn enforce_min_size(region: CropRegion, width: i32, height: i32) -> CropRegion {
+    let mut sized = region;
+    if sized.right - sized.left < MIN_CROP_SIZE {
+        let missing = MIN_CROP_SIZE - (sized.right - sized.left);
+        if sized.right + missing <= width {
+            sized.right += missing;
+        } else {
+            sized.left = (sized.right - MIN_CROP_SIZE).max(0);
+        }
+    }
+    if sized.bottom - sized.top < MIN_CROP_SIZE {
+        let missing = MIN_CROP_SIZE - (sized.bottom - sized.top);
+        if sized.bottom + missing <= height {
+            sized.bottom += missing;
+        } else {
+            sized.top = (sized.bottom - MIN_CROP_SIZE).max(0);
+        }
+    }
+    sized
+}
+
+/// The region between two points, clamped into the capture.
+pub fn region_from_drag(
+    origin: (i32, i32),
+    current: (i32, i32),
+    width: i32,
+    height: i32,
+) -> CropRegion {
+    let region = CropRegion {
+        left: origin.0.min(current.0),
+        top: origin.1.min(current.1),
+        right: origin.0.max(current.0),
+        bottom: origin.1.max(current.1),
+    };
+    clamp_region(region, width, height)
+}
+
+/// Moves the region by the given offset, without letting it leave the capture.
+///
+/// The region keeps its size: the movement stops at the edge of the capture.
+pub fn move_region(start: CropRegion, delta: (i32, i32), width: i32, height: i32) -> CropRegion {
+    let dx = delta.0.clamp(-start.left, width - start.right);
+    let dy = delta.1.clamp(-start.top, height - start.bottom);
+    CropRegion {
+        left: start.left + dx,
+        top: start.top + dy,
+        right: start.right + dx,
+        bottom: start.bottom + dy,
+    }
+}
+
+/// Resizes the region by dragging `handle` to `current`.
+///
+/// The result is clamped into the capture and is never smaller than
+/// [`MIN_CROP_SIZE`].
+pub fn resize_region(
+    start: CropRegion,
+    handle: Handle,
+    current: (i32, i32),
+    width: i32,
+    height: i32,
+) -> CropRegion {
+    let mut region = start;
+    match handle {
+        Handle::TopLeft => {
+            region.left = current.0;
+            region.top = current.1;
+        }
+        Handle::Top => region.top = current.1,
+        Handle::TopRight => {
+            region.right = current.0;
+            region.top = current.1;
+        }
+        Handle::Right => region.right = current.0,
+        Handle::BottomRight => {
+            region.right = current.0;
+            region.bottom = current.1;
+        }
+        Handle::Bottom => region.bottom = current.1,
+        Handle::BottomLeft => {
+            region.left = current.0;
+            region.bottom = current.1;
+        }
+        Handle::Left => region.left = current.0,
+    }
+    let clamped = clamp_region(region, width, height);
+    enforce_min_size(clamped, width, height)
+}
+
+/// The candidate positions of the toolbar, in the order they are tried.
+///
+/// Before a selection is made, the toolbar sits in the corner of the screen.
+pub fn toolbar_candidates(
+    region: Option<CropRegion>,
+    width: i32,
+    height: i32,
+    toolbar_width: i32,
+    toolbar_height: i32,
+) -> Vec<CropRegion> {
+    let Some(region) = region else {
+        return vec![CropRegion {
+            left: width - 16 - toolbar_width,
+            top: height - 16 - toolbar_height,
+            right: width - 16,
+            bottom: height - 16,
+        }];
+    };
+
+    vec![
+        // right below the selection
+        CropRegion {
+            left: region.right + TB_GAP,
+            top: region.bottom + TB_GAP,
+            right: region.right + TB_GAP + toolbar_width,
+            bottom: region.bottom + TB_GAP + toolbar_height,
+        },
+        // below the selection, aligned with its right edge
+        CropRegion {
+            left: region.right - toolbar_width,
+            top: region.bottom + TB_GAP,
+            right: region.right,
+            bottom: region.bottom + TB_GAP + toolbar_height,
+        },
+        // right of the selection, aligned with its bottom edge
+        CropRegion {
+            left: region.right + TB_GAP,
+            top: region.bottom - toolbar_height,
+            right: region.right + TB_GAP + toolbar_width,
+            bottom: region.bottom,
+        },
+    ]
+}
+
+/// The place the toolbar goes.
+///
+/// The first candidate that lies completely inside the capture wins; when none
+/// of them fits, the toolbar ends up in the corner of the screen.
+pub fn pick_toolbar_rect(
+    region: Option<CropRegion>,
+    width: i32,
+    height: i32,
+    toolbar_width: i32,
+    toolbar_height: i32,
+) -> CropRegion {
+    for candidate in toolbar_candidates(region, width, height, toolbar_width, toolbar_height) {
+        if candidate.left >= 0
+            && candidate.top >= 0
+            && candidate.right <= width
+            && candidate.bottom <= height
+        {
+            return candidate;
+        }
+    }
+
+    let x = (width - toolbar_width).max(0);
+    let y = (height - toolbar_height).max(0);
+    CropRegion {
+        left: x,
+        top: y,
+        right: x + toolbar_width,
+        bottom: y + toolbar_height,
+    }
+}
+
+/// The place the size bubble goes.
+///
+/// The bubble follows the selection, but it must never cover the toolbar, so
+/// a candidate that would overlap it is skipped.
+pub fn pick_bubble_rect(
+    region: CropRegion,
+    bubble_width: i32,
+    bubble_height: i32,
+    toolbar: CropRegion,
+    width: i32,
+    height: i32,
+) -> CropRegion {
+    let candidates = [
+        // below the selection, aligned with its right edge
+        CropRegion {
+            left: region.right - bubble_width,
+            top: region.bottom + BUBBLE_GAP,
+            right: region.right,
+            bottom: region.bottom + BUBBLE_GAP + bubble_height,
+        },
+        // above the selection, aligned with its right edge
+        CropRegion {
+            left: region.right - bubble_width,
+            top: region.top - BUBBLE_GAP - bubble_height,
+            right: region.right,
+            bottom: region.top - BUBBLE_GAP,
+        },
+        // inside the selection, at its top-left corner
+        CropRegion {
+            left: region.left,
+            top: region.top,
+            right: region.left + bubble_width,
+            bottom: region.top + bubble_height,
+        },
+    ];
+
+    for candidate in candidates {
+        if candidate.left < 0
+            || candidate.top < 0
+            || candidate.right > width
+            || candidate.bottom > height
+        {
+            continue;
+        }
+        if intersects(candidate, toolbar) {
+            continue;
+        }
+        return candidate;
+    }
+
+    // Nothing fits: the bubble goes into the corner of the selection.
+    candidates[2]
+}
+
 /// The toolbar buttons, in the order the original draws them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolButton {
@@ -113,7 +360,7 @@ const BTN_GAP: i32 = 4;
 /// Padding between the toolbar panel edge and its buttons.
 const TB_PAD: i32 = 8;
 /// Gap between the selection and the toolbar when the toolbar follows it.
-const TB_GAP: i32 = 10;
+pub const TB_GAP: i32 = 10;
 
 /// The radius within which a resize handle is picked up, in device pixels.
 const HANDLE_HIT: i32 = 7;
@@ -121,6 +368,21 @@ const HANDLE_HIT: i32 = 7;
 const CORNER_HALF: i32 = 5;
 /// Half the side length of an edge handle, in device pixels.
 const EDGE_HALF: i32 = 4;
+
+/// The smallest size a selection may have, in device pixels.
+pub const MIN_CROP_SIZE: i32 = 4;
+/// The distance between the selection and the size bubble, in device pixels.
+const BUBBLE_GAP: i32 = 6;
+/// The font size of the size bubble, in logical pixels.
+const BUBBLE_FONT: f32 = 13.0;
+/// The height of the size bubble, in logical pixels.
+const BUBBLE_HEIGHT: f32 = 24.0;
+/// The estimated width of one character of the size bubble, in logical pixels.
+const BUBBLE_CHAR_WIDTH: f32 = 8.0;
+/// The horizontal padding of the size bubble, in logical pixels.
+const BUBBLE_PADDING: f32 = 16.0;
+/// How long a temporary hint stays visible, in milliseconds.
+const HINT_TIMEOUT_MS: u64 = 3_000;
 
 /// The eight resize handles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +434,7 @@ struct DragState {
 }
 
 /// A snapshot of the undoable state.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
     region: Option<CropRegion>,
     marks: Vec<Mark>,
@@ -215,6 +477,8 @@ pub struct Cropper {
     /// covers it exactly. Until then the mouse coordinates cannot be mapped
     /// onto the capture.
     ready: bool,
+    /// A temporary hint that replaces the default one for a few seconds.
+    hint: Option<(String, Instant)>,
 }
 
 /// Opens the cropper over the given capture.
@@ -234,7 +498,12 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         region: None,
         marks: Vec::new(),
         preview: None,
-        history: Vec::new(),
+        // The history starts with the empty state, so that the very first
+        // step can be undone as well.
+        history: vec![Snapshot {
+            region: None,
+            marks: Vec::new(),
+        }],
         history_index: 0,
         tool: Tool::Select,
         drag: DragState {
@@ -252,6 +521,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         color_pick: None,
         frame: 0,
         ready: false,
+        hint: None,
     };
 
     cx.open_window(
@@ -317,15 +587,24 @@ impl Cropper {
     }
 
     /// Pushes the current state onto the undo history.
+    ///
+    /// A step that does not change anything is not a step: a click without a
+    /// drag would otherwise fill the history with states that undo to
+    /// themselves, and `Ctrl+Z` would have to be pressed for nothing.
     fn push_history(&mut self) {
+        let snapshot = Snapshot {
+            region: self.region,
+            marks: self.marks.clone(),
+        };
+        if self.history.get(self.history_index) == Some(&snapshot) {
+            return;
+        }
+
         // The history holds the states; `history_index` points at the current
         // one. Everything after it is dropped, the same way the original's
         // history does.
         self.history.truncate(self.history_index + 1);
-        self.history.push(Snapshot {
-            region: self.region,
-            marks: self.marks.clone(),
-        });
+        self.history.push(snapshot);
         self.history_index = self.history.len() - 1;
     }
 
@@ -367,34 +646,6 @@ impl Cropper {
             right: self.capture_size().0,
             bottom: self.capture_size().1,
         })
-    }
-
-    /// Applies a resize of the selection to `current`.
-    fn resize_region(start: CropRegion, handle: Handle, current: (i32, i32)) -> CropRegion {
-        let mut region = start;
-        match handle {
-            Handle::TopLeft => {
-                region.left = current.0;
-                region.top = current.1;
-            }
-            Handle::Top => region.top = current.1,
-            Handle::TopRight => {
-                region.right = current.0;
-                region.top = current.1;
-            }
-            Handle::Right => region.right = current.0,
-            Handle::BottomRight => {
-                region.right = current.0;
-                region.bottom = current.1;
-            }
-            Handle::Bottom => region.bottom = current.1,
-            Handle::BottomLeft => {
-                region.left = current.0;
-                region.bottom = current.1;
-            }
-            Handle::Left => region.left = current.0,
-        }
-        region
     }
 
     /// The anchor point of a handle, in capture-local device pixels.
@@ -448,59 +699,7 @@ impl Cropper {
             TB_PAD * 2 + BUTTONS.len() as i32 * BTN_SIZE + (BUTTONS.len() as i32 - 1) * BTN_GAP;
         let tb_height = TB_PAD * 2 + BTN_SIZE;
 
-        let Some(region) = self.region else {
-            // Before a selection is made the toolbar sits in the corner.
-            let x = width - 16 - tb_width;
-            let y = height - 16 - tb_height;
-            return CropRegion {
-                left: x,
-                top: y,
-                right: x + tb_width,
-                bottom: y + tb_height,
-            };
-        };
-
-        let candidates = [
-            CropRegion {
-                left: region.right + TB_GAP,
-                top: region.bottom + TB_GAP,
-                right: region.right + TB_GAP + tb_width,
-                bottom: region.bottom + TB_GAP + tb_height,
-            },
-            CropRegion {
-                left: region.right - tb_width,
-                top: region.bottom + TB_GAP,
-                right: region.right,
-                bottom: region.bottom + TB_GAP + tb_height,
-            },
-            CropRegion {
-                left: region.right + TB_GAP,
-                top: region.bottom - tb_height,
-                right: region.right + TB_GAP + tb_width,
-                bottom: region.bottom,
-            },
-        ];
-
-        for candidate in candidates {
-            if candidate.left >= 0
-                && candidate.top >= 0
-                && candidate.right <= width
-                && candidate.bottom <= height
-            {
-                return candidate;
-            }
-        }
-
-        // Fall back to the bottom-right corner; the handle hit test takes
-        // priority over the toolbar anyway.
-        let x = (width - tb_width).max(0);
-        let y = (height - tb_height).max(0);
-        CropRegion {
-            left: x,
-            top: y,
-            right: x + tb_width,
-            bottom: y + tb_height,
-        }
+        pick_toolbar_rect(self.region, width, height, tb_width, tb_height)
     }
 
     /// The rectangle of a toolbar button, in capture-local device pixels.
@@ -656,8 +855,7 @@ impl Cropper {
                 });
             }
             Tool::Select => {
-                // A press inside the selection moves it; a press outside starts
-                // a new selection.
+                // A press inside the selection moves it.
                 let inside = self.region.is_some_and(|r| r.contains(point.0, point.1));
                 if inside {
                     self.drag = DragState {
@@ -665,6 +863,11 @@ impl Cropper {
                         origin: point,
                         start_rect: self.region.unwrap(),
                     };
+                } else if self.region.is_some() {
+                    // Outside of an existing selection the drag is ignored: the
+                    // selection may only be resized and moved, a stray click
+                    // must not throw away the framing. `Esc` cancels it.
+                    self.set_hint("裁剪框只能调整大小和位置；按 Esc 取消选区");
                 } else {
                     self.drag = DragState {
                         mode: DragMode::NewSelection,
@@ -700,27 +903,20 @@ impl Cropper {
             DragMode::None => {}
             DragMode::NewSelection => {
                 let origin = self.drag.origin;
-                self.region = Some(CropRegion {
-                    left: origin.0.min(point.0),
-                    top: origin.1.min(point.1),
-                    right: origin.0.max(point.0),
-                    bottom: origin.1.max(point.1),
-                });
+                let (width, height) = self.capture_size();
+                self.region = Some(region_from_drag(origin, point, width, height));
             }
             DragMode::MoveSelection => {
                 let dx = point.0 - self.drag.origin.0;
                 let dy = point.1 - self.drag.origin.1;
                 let start = self.drag.start_rect;
-                self.region = Some(CropRegion {
-                    left: start.left + dx,
-                    top: start.top + dy,
-                    right: start.right + dx,
-                    bottom: start.bottom + dy,
-                });
+                let (width, height) = self.capture_size();
+                self.region = Some(move_region(start, (dx, dy), width, height));
             }
             DragMode::Resize(handle) => {
                 let start = self.drag.start_rect;
-                self.region = Some(Self::resize_region(start, handle, point));
+                let (width, height) = self.capture_size();
+                self.region = Some(resize_region(start, handle, point, width, height));
             }
             DragMode::Annotate => {
                 if let Some(preview) = self.preview.as_mut() {
@@ -731,7 +927,7 @@ impl Cropper {
     }
 
     /// Handles the mouse being released.
-    fn on_mouse_up(&mut self) {
+    fn on_mouse_up(&mut self, position: Point<Pixels>, window: &mut Window, click_count: usize) {
         match self.drag.mode {
             DragMode::Annotate => {
                 if let Some(preview) = self.preview.take() {
@@ -741,6 +937,10 @@ impl Cropper {
                     {
                         self.marks.push(preview);
                         self.push_history();
+                        // The annotation tools are one-shot tools: the tool
+                        // returns to the selection mode, so that the next drag
+                        // moves the selection instead of drawing another mark.
+                        self.tool = Tool::Select;
                     }
                 }
             }
@@ -748,6 +948,7 @@ impl Cropper {
                 if let Some(region) = self.region {
                     if region.is_empty() {
                         self.region = None;
+                        self.push_history();
                     } else {
                         self.push_history();
                     }
@@ -757,6 +958,19 @@ impl Cropper {
         }
 
         self.drag.mode = DragMode::None;
+
+        // A double click inside the selection saves it, like the original app.
+        if click_count >= 2 {
+            let point = self.device_point(window, position);
+            if self.hit_button(point).is_some() {
+                // Double clicks on the toolbar are ignored.
+                return;
+            }
+            match self.region {
+                Some(region) if region.contains(point.0, point.1) => self.save(window),
+                _ => self.set_hint("请在裁剪框内双击以保存"),
+            }
+        }
     }
 
     /// Runs the action of a toolbar button.
@@ -782,8 +996,20 @@ impl Cropper {
             }
             ToolButton::Arrow => self.tool = Tool::Arrow,
             ToolButton::Rect => self.tool = Tool::Rect,
-            ToolButton::Undo => self.undo(),
-            ToolButton::Redo => self.redo(),
+            ToolButton::Undo => {
+                if self.can_undo() {
+                    self.undo();
+                } else {
+                    self.set_hint("没有可撤销的操作");
+                }
+            }
+            ToolButton::Redo => {
+                if self.can_redo() {
+                    self.redo();
+                } else {
+                    self.set_hint("没有可重做的操作");
+                }
+            }
             ToolButton::Save => self.save(window),
             ToolButton::Copy => self.copy(window),
             ToolButton::Float => self.float(window),
@@ -803,11 +1029,7 @@ impl Cropper {
                 // one closes the cropper. The annotations are kept: they are
                 // in absolute screen coordinates, and cancelling the
                 // selection is a step that can be undone.
-                if self.region.is_some() {
-                    self.region = None;
-                    self.tool = Tool::Select;
-                    self.push_history();
-                } else {
+                if !self.cancel_selection() {
                     window.remove_window();
                 }
             }
@@ -818,6 +1040,92 @@ impl Cropper {
             "enter" => self.save(window),
             _ => {}
         }
+    }
+
+    /// Shows a temporary hint at the bottom of the screen.
+    ///
+    /// The hint replaces the default one, so that the user sees why an action
+    /// did nothing. It is shown for at least [`HINT_TIMEOUT_MS`]; afterwards it
+    /// goes back to the default one at the next redraw (the cropper redraws
+    /// whenever the mouse moves).
+    fn set_hint(&mut self, text: impl Into<String>) {
+        self.hint = Some((
+            text.into(),
+            Instant::now() + Duration::from_millis(HINT_TIMEOUT_MS),
+        ));
+    }
+
+    /// The hint that is shown at the bottom of the screen.
+    fn hint_text(&self) -> String {
+        if let Some((text, deadline)) = &self.hint {
+            if Instant::now() < *deadline {
+                return text.clone();
+            }
+        }
+
+        if self.region.is_some() {
+            "拖动裁剪框四角改大小 · 拖动框内移动 · 工具栏跟着框走 · Ctrl+Z 撤销 · 双击裁剪框保存"
+                .to_string()
+        } else {
+            "拖动鼠标框选区域 · 双击裁剪框保存 · 工具栏可标注 · Ctrl+Z 撤销".to_string()
+        }
+    }
+
+    /// Cancels the selection and returns to the selection mode.
+    ///
+    /// The original app uses this for the right mouse button *and* for the
+    /// escape key, so that both entrances behave exactly the same. It reports
+    /// whether there was a selection to cancel.
+    fn cancel_selection(&mut self) -> bool {
+        if self.region.is_none() {
+            return false;
+        }
+
+        self.region = None;
+        self.tool = Tool::Select;
+        self.push_history();
+        self.set_hint("已取消选区（Esc 再按一次退出截图）");
+        true
+    }
+
+    /// Handles a press of the right mouse button: it cancels the selection.
+    fn on_right_mouse_down(&mut self) {
+        if !self.ready {
+            return;
+        }
+        self.cancel_selection();
+    }
+
+    /// The text of the size bubble, for example "1920 × 1080".
+    fn bubble_text(&self) -> Option<String> {
+        let region = self.region?;
+        if region.is_empty() {
+            return None;
+        }
+        Some(format!("{} × {}", region.width(), region.height()))
+    }
+
+    /// The rectangle of the size bubble, in capture-local device pixels.
+    fn bubble_rect(&self, scale: f32) -> Option<CropRegion> {
+        let region = self.region?;
+        if region.is_empty() {
+            return None;
+        }
+        let text = self.bubble_text()?;
+        let characters = text.chars().count() as f32;
+        let bubble_width =
+            ((characters * BUBBLE_CHAR_WIDTH + BUBBLE_PADDING) * scale).round() as i32;
+        let bubble_height = (BUBBLE_HEIGHT * scale).round() as i32;
+        let (width, height) = self.capture_size();
+
+        Some(pick_bubble_rect(
+            region,
+            bubble_width,
+            bubble_height,
+            self.toolbar_rect(),
+            width,
+            height,
+        ))
     }
 }
 
@@ -875,11 +1183,11 @@ impl Render for Cropper {
         let show_handles = tool == Tool::Select
             && region.is_some()
             && self.drag.mode == DragMode::None;
-        let hint = if region.is_some() {
-            "拖动裁剪框四角改大小 · 拖动框内移动 · 工具栏跟着框走 · Ctrl+Z 撤销 · 双击裁剪框保存"
-        } else {
-            "拖动鼠标框选区域 · 双击裁剪框保存 · 工具栏可标注 · Ctrl+Z 撤销"
-        };
+        let hint = self.hint_text();
+        let can_undo = self.can_undo();
+        let can_redo = self.can_redo();
+        let bubble = self.bubble_rect(scale);
+        let bubble_text = self.bubble_text();
 
         // The image and the overlay canvas have to cover the same area, so
         // both are positioned absolutely inside the root element.
@@ -908,9 +1216,18 @@ impl Render for Cropper {
             })
             .on_mouse_up(MouseButton::Left, {
                 let entity = entity.clone();
+                move |event, window, cx| {
+                    entity.update(cx, |this, cx| {
+                        this.on_mouse_up(event.position, window, event.click_count);
+                        cx.notify();
+                    });
+                }
+            })
+            .on_mouse_down(MouseButton::Right, {
+                let entity = entity.clone();
                 move |_event, _window, cx| {
                     entity.update(cx, |this, cx| {
-                        this.on_mouse_up();
+                        this.on_right_mouse_down();
                         cx.notify();
                     });
                 }
@@ -943,6 +1260,9 @@ impl Render for Cropper {
                             show_handles,
                             hover,
                             scale,
+                            bubble,
+                            can_undo,
+                            can_redo,
                         );
                     },
                 )
@@ -957,7 +1277,22 @@ impl Render for Cropper {
                     .bg(gpui::rgba(0x141418e6))
                     .text_color(gpui::rgba(0xe1e1e8ff))
                     .text_size(px(14.0 / scale))
-                    .child(hint),
+                    .child(gpui::SharedString::from(hint)),
+            )
+            // The size bubble: the size of the selection in pixels.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(bubble.map(|b| b.left as f32).unwrap_or(0.0) / scale))
+                    .top(px(bubble.map(|b| b.top as f32).unwrap_or(0.0) / scale))
+                    .w(px(bubble.map(|b| b.width() as f32).unwrap_or(0.0) / scale))
+                    .h(px(bubble.map(|b| b.height() as f32).unwrap_or(0.0) / scale))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(gpui::rgba(0xe1e1e8ff))
+                    .text_size(px(BUBBLE_FONT))
+                    .child(gpui::SharedString::from(bubble_text.unwrap_or_default())),
             )
     }
 }
@@ -1026,6 +1361,9 @@ fn paint_scene(
     show_handles: bool,
     hover: Option<ToolButton>,
     scale: f32,
+    bubble: Option<CropRegion>,
+    can_undo: bool,
+    can_redo: bool,
 ) {
     let to = |device: f32| px(device / scale);
 
@@ -1097,7 +1435,23 @@ fn paint_scene(
         paint_mark(window, mark, scale);
     }
     // The toolbar.
-    paint_toolbar(window, toolbar, hover, scale);
+    paint_toolbar(window, toolbar, hover, scale, can_undo, can_redo);
+
+    // The background of the size bubble; the text itself is an element, so
+    // that it is rendered with the proper font.
+    if let Some(bubble) = bubble {
+        window.paint_quad(gpui::PaintQuad {
+            bounds: Bounds {
+                origin: gpui::point(to(bubble.left as f32), to(bubble.top as f32)),
+                size: gpui::size(to(bubble.width() as f32), to(bubble.height() as f32)),
+            },
+            corner_radii: Corners::all(px(0.0)),
+            background: gpui::rgba(0x141418e6).into(),
+            border_widths: Edges::all(px(0.0)),
+            border_color: gpui::rgba(0x00000000).into(),
+            border_style: gpui::BorderStyle::Solid,
+        });
+    }
 
     // The selection frame.
     if let Some(region) = region {
@@ -1280,6 +1634,8 @@ fn paint_toolbar(
     toolbar: CropRegion,
     hover: Option<ToolButton>,
     scale: f32,
+    can_undo: bool,
+    can_redo: bool,
 ) {
     let to = |device: f32| px(device / scale);
 
@@ -1332,7 +1688,14 @@ fn paint_toolbar(
             });
         }
 
-        paint_button_icon(window, *button, bounds, scale);
+        // The undo and the redo button are greyed out when there is nothing to
+        // undo or to redo.
+        let enabled = match button {
+            ToolButton::Undo => can_undo,
+            ToolButton::Redo => can_redo,
+            _ => true,
+        };
+        paint_button_icon(window, *button, bounds, scale, enabled);
     }
 }
 
@@ -1342,6 +1705,7 @@ fn paint_button_icon(
     button: ToolButton,
     bounds: Bounds<Pixels>,
     scale: f32,
+    enabled: bool,
 ) {
     let left = f32::from(bounds.origin.x);
     let top = f32::from(bounds.origin.y);
@@ -1349,10 +1713,18 @@ fn paint_button_icon(
     let bottom = top + f32::from(bounds.size.height);
     let inset = 8.0 / scale;
 
+    // The disabled colour is the one the original app uses for the buttons
+    // that cannot be used.
     let color: gpui::Hsla = match button {
         ToolButton::Arrow => gpui::rgba(0xe0e0e8ff).into(),
         ToolButton::Rect => gpui::rgba(0xe0e0e8ff).into(),
-        ToolButton::Undo | ToolButton::Redo => gpui::rgba(0xe0e0e8ff).into(),
+        ToolButton::Undo | ToolButton::Redo => {
+            if enabled {
+                gpui::rgba(0xe0e0e8ff).into()
+            } else {
+                gpui::rgba(0x787880ff).into()
+            }
+        }
         ToolButton::Save => gpui::rgba(0xe0e0e8ff).into(),
         ToolButton::Copy => gpui::rgba(0xe0e0e8ff).into(),
         ToolButton::Float => gpui::rgba(0xe0e0e8ff).into(),

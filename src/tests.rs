@@ -323,3 +323,145 @@ fn a_registered_window_class_can_create_a_window() {
     };
     assert!(window.is_ok(), "the window of the registered class was not created");
 }
+
+/// The geometry rules of the cropper.
+///
+/// The cropper draws and reacts on the GPUI thread, but every rule about
+/// where a selection may be and where the toolbar and the size bubble go is a
+/// pure function, so it can be checked without a window.
+mod cropper_geometry {
+    use crate::ui::cropper::{
+        clamp_region, enforce_min_size, move_region, pick_bubble_rect, pick_toolbar_rect,
+        region_from_drag, resize_region, CropRegion, Handle, MIN_CROP_SIZE, TB_GAP,
+    };
+
+    /// A capture of 1000 x 800 device pixels.
+    const WIDTH: i32 = 1000;
+    const HEIGHT: i32 = 800;
+
+    fn region(left: i32, top: i32, right: i32, bottom: i32) -> CropRegion {
+        CropRegion {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_selection_may_not_leave_the_capture() {
+        let clamped = clamp_region(region(-50, -20, 1200, 900), WIDTH, HEIGHT);
+        assert_eq!(clamped, region(0, 0, WIDTH, HEIGHT));
+    }
+
+    #[test]
+    fn a_selection_keeps_its_minimum_size() {
+        // Dragging the left handle past the right one would make the
+        // selection vanish; it keeps its minimum size instead.
+        let sized = enforce_min_size(region(100, 100, 102, 100), WIDTH, HEIGHT);
+        assert_eq!(sized.width(), MIN_CROP_SIZE);
+        assert_eq!(sized.height(), MIN_CROP_SIZE);
+        assert_eq!(sized.right, 100 + MIN_CROP_SIZE);
+    }
+
+    #[test]
+    fn a_selection_grows_towards_the_inside_of_the_capture() {
+        // There is no room to the right, so the selection grows to the left.
+        let sized = enforce_min_size(region(WIDTH - 2, 0, WIDTH, 10), WIDTH, HEIGHT);
+        assert_eq!(sized.left, WIDTH - MIN_CROP_SIZE);
+        assert_eq!(sized.right, WIDTH);
+    }
+
+    #[test]
+    fn moving_a_selection_stops_at_the_edge() {
+        let moved = move_region(region(0, 0, 100, 100), (-50, -50), WIDTH, HEIGHT);
+        assert_eq!(moved, region(0, 0, 100, 100));
+
+        let moved = move_region(region(0, 0, 100, 100), (10_000, 0), WIDTH, HEIGHT);
+        assert_eq!(moved, region(WIDTH - 100, 0, WIDTH, 100));
+    }
+
+    #[test]
+    fn a_drag_outside_of_the_capture_is_clamped() {
+        let dragged = region_from_drag((10, 10), (5000, 5000), WIDTH, HEIGHT);
+        assert_eq!(dragged, region(10, 10, WIDTH, HEIGHT));
+    }
+
+    #[test]
+    fn resizing_a_handle_is_clamped_and_keeps_the_minimum_size() {
+        // The bottom right handle is dragged far outside of the capture.
+        let resized = resize_region(
+            region(10, 10, 100, 100),
+            Handle::BottomRight,
+            (5000, 5000),
+            WIDTH,
+            HEIGHT,
+        );
+        assert_eq!(resized, region(10, 10, WIDTH, HEIGHT));
+
+        // The right handle is dragged past the left one.
+        let resized = resize_region(
+            region(10, 10, 100, 100),
+            Handle::Right,
+            (0, 50),
+            WIDTH,
+            HEIGHT,
+        );
+        assert_eq!(resized.width(), MIN_CROP_SIZE);
+        assert_eq!(resized.left, 10);
+    }
+
+    #[test]
+    fn the_toolbar_takes_the_first_candidate_that_fits() {
+        let selection = region(100, 100, 200, 200);
+        let toolbar = pick_toolbar_rect(Some(selection), WIDTH, HEIGHT, 372, 52);
+        assert_eq!(
+            toolbar,
+            region(
+                200 + TB_GAP,
+                200 + TB_GAP,
+                200 + TB_GAP + 372,
+                200 + TB_GAP + 52
+            )
+        );
+
+        // A selection at the right edge: the toolbar cannot go to the right,
+        // so it goes below the selection.
+        let selection = region(WIDTH - 50, 100, WIDTH, 200);
+        let toolbar = pick_toolbar_rect(Some(selection), WIDTH, HEIGHT, 372, 52);
+        assert_eq!(toolbar.left, WIDTH - 372);
+        assert_eq!(toolbar.top, 200 + TB_GAP);
+    }
+
+    #[test]
+    fn the_toolbar_falls_back_to_the_corner_of_the_screen() {
+        // A selection that fills the whole screen: no candidate fits.
+        let selection = region(0, 0, WIDTH, HEIGHT);
+        let toolbar = pick_toolbar_rect(Some(selection), WIDTH, HEIGHT, 372, 52);
+        assert_eq!(toolbar, region(WIDTH - 372, HEIGHT - 52, WIDTH, HEIGHT));
+    }
+
+    #[test]
+    fn the_size_bubble_avoids_the_toolbar() {
+        // A selection at the right edge: the toolbar has to go below it,
+        // aligned with its right edge, and the bubble would end up underneath
+        // it. So the bubble goes above the selection instead.
+        let selection = region(WIDTH - 100, 100, WIDTH, 200);
+        let toolbar = pick_toolbar_rect(Some(selection), WIDTH, HEIGHT, 372, 52);
+        assert_eq!(toolbar.top, 200 + TB_GAP);
+
+        let bubble = pick_bubble_rect(selection, 100, 24, toolbar, WIDTH, HEIGHT);
+        assert_eq!(bubble, region(WIDTH - 100, 100 - 6 - 24, WIDTH, 100 - 6));
+    }
+
+    #[test]
+    fn the_size_bubble_stays_inside_the_capture() {
+        // A selection at the bottom right: only the corner of the selection
+        // is left for the bubble.
+        let selection = region(WIDTH - 50, HEIGHT - 50, WIDTH, HEIGHT);
+        let toolbar = region(0, 0, 10, 10);
+        let bubble = pick_bubble_rect(selection, 100, 24, toolbar, WIDTH, HEIGHT);
+        assert!(bubble.left >= 0 && bubble.top >= 0);
+        assert!(bubble.right <= WIDTH && bubble.bottom <= HEIGHT);
+    }
+}

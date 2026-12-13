@@ -19,17 +19,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, SetLayeredWindowAttributes, SetTimer, SetWindowPos, ShowWindow,
     TranslateMessage, HWND_TOPMOST, LWA_ALPHA, MSG, SW_SHOWNOACTIVATE, WNDCLASSW, WM_CLOSE,
     WM_DESTROY, WM_PAINT, WM_TIMER, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 /// Class name of the thumbnail toast window.
 const TOAST_CLASS: &str = "SnapAllV2ToastWindow";
-/// Size of the thumbnail in device pixels.
-const TOAST_WIDTH: i32 = 240;
-const TOAST_HEIGHT: i32 = 160;
-/// Distance between the toast and the edge of the monitor.
-const TOAST_MARGIN: i32 = 16;
-/// How long the toast is shown, in milliseconds.
+/// The largest size of the thumbnail, in DIP.
+const TOAST_MAX_WIDTH_DIP: f32 = 240.0;
+const TOAST_MAX_HEIGHT_DIP: f32 = 160.0;
+/// The distance between the thumbnail and the edge of the work area, in DIP.
+const TOAST_MARGIN_DIP: f32 = 24.0;
+/// The factor a small screenshot is blown up by at most.
+const TOAST_MAX_UPSCALE: f32 = 2.0;
+/// How long the thumbnail stays fully visible, in milliseconds.
+const TOAST_VISIBLE_MS: u32 = 1000;
+/// How long the fade out takes, in milliseconds.
 const TOAST_FADE_MS: u32 = 260;
 /// How often the fade is stepped, in milliseconds.
 const TOAST_FADE_STEP_MS: u32 = 30;
@@ -56,33 +60,65 @@ pub fn play_shutter_sound() {
     });
 }
 
-/// Builds the WAV data of the shutter sound: two clicks with a bit of noise.
-fn shutter_wav() -> Vec<u8> {
+/// Builds the WAV data of the shutter sound.
+///
+/// The sound is two mechanical clicks: a short noise burst, a body around
+/// 220 Hz and a tick at 3200 Hz. The first click is at 0 ms, the second one
+/// 55 ms later and a bit louder, the whole sound is 120 ms long.
+pub fn shutter_wav() -> Vec<u8> {
     const RATE: u32 = 44_100;
-    const CLICK_MS: u32 = 8;
+    /// The length of the whole sound, in milliseconds.
+    const TOTAL_MS: u32 = 120;
+    /// The decay of the noise, in milliseconds.
+    const NOISE_TAU_MS: f32 = 3.5;
+    /// The decay of the body, in milliseconds.
+    const BODY_TAU_MS: f32 = 10.0;
+    /// The decay of the tick, in milliseconds.
+    const TICK_TAU_MS: f32 = 2.0;
+    /// The frequency of the body, in hertz.
+    const BODY_HZ: f32 = 220.0;
+    /// The frequency of the tick, in hertz.
+    const TICK_HZ: f32 = 3200.0;
+    /// The peak of the sound, as a fraction of the full scale.
+    const PEAK: f32 = 0.92;
 
-    // Two clicks, the second one a little later.
-    let clicks = [(0u32, 1.0f32), (55, 0.7)];
-    let total_ms = clicks
-        .iter()
-        .map(|(offset, _)| offset + CLICK_MS)
-        .max()
-        .unwrap_or(CLICK_MS);
-    let samples = (RATE * total_ms / 1000) as usize;
+    // Two clicks: the offset in milliseconds and their gain.
+    let clicks = [(0u32, 1.0f32), (55, 1.18)];
+    let samples = (RATE * TOTAL_MS / 1000) as usize;
 
-    let mut data = vec![0i16; samples];
-    for (offset, gain) in clicks {
-        let start = (RATE * offset / 1000) as usize;
-        let end = start + (RATE * CLICK_MS as u32 / 1000) as usize;
+    let mut data = vec![0f32; samples];
+    for (offset_ms, gain) in clicks {
+        let start = (RATE * offset_ms / 1000) as usize;
+        // The clicks are a few milliseconds long, the decay does the rest.
+        let length = (RATE * 40 / 1000) as usize;
+
         let mut seed: u32 = 0x1234_5678;
-        for sample in data[start..end.min(samples)].iter_mut() {
+        for index in 0..length {
+            let Some(sample) = data.get_mut(start + index) else {
+                break;
+            };
+            let time_ms = index as f32 * 1000.0 / RATE as f32;
+
             // A cheap deterministic noise generator, so that the click has
             // some texture without needing a random source.
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let noise = ((seed >> 16) as f32 / 32_768.0) - 1.0;
-            *sample = (noise * 6_000.0 * gain) as i16;
+
+            let noise = noise * (-time_ms / NOISE_TAU_MS).exp();
+            let body = (2.0 * std::f32::consts::PI * BODY_HZ * time_ms / 1000.0).sin()
+                * (-time_ms / BODY_TAU_MS).exp();
+            let tick = (2.0 * std::f32::consts::PI * TICK_HZ * time_ms / 1000.0).sin()
+                * (-time_ms / TICK_TAU_MS).exp();
+
+            *sample += (noise * 0.55 + body * 0.30 + tick * 0.15) * gain;
         }
     }
+
+    // The peak is normalised, so that the sound always has the same volume.
+    let peak = data
+        .iter()
+        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+    let scale = if peak > 0.0 { PEAK / peak } else { 0.0 };
 
     let bytes = data.len() * 2;
     let mut wav = Vec::with_capacity(44 + bytes);
@@ -99,7 +135,8 @@ fn shutter_wav() -> Vec<u8> {
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&(bytes as u32).to_le_bytes());
     for sample in data {
-        wav.extend_from_slice(&sample.to_le_bytes());
+        let value = (sample * scale * i16::MAX as f32) as i16;
+        wav.extend_from_slice(&value.to_le_bytes());
     }
     wav
 }
@@ -126,6 +163,55 @@ struct Toast {
     shown_at: std::time::Instant,
 }
 
+/// The size of the thumbnail window, in device pixels.
+///
+/// The size is defined in DIP and scaled by the dpi of the monitor, so that
+/// the thumbnail looks the same on every screen. A small screenshot is blown
+/// up, but never by more than twice.
+pub fn toast_size(image: &BgraImage, dpi: u32) -> (i32, i32) {
+    let max_width = (TOAST_MAX_WIDTH_DIP * dpi as f32 / 96.0).round() as i32;
+    let max_height = (TOAST_MAX_HEIGHT_DIP * dpi as f32 / 96.0).round() as i32;
+
+    let width = image.width.max(1) as f32;
+    let height = image.height.max(1) as f32;
+    let scale = (max_width as f32 / width)
+        .min(max_height as f32 / height)
+        .min(TOAST_MAX_UPSCALE);
+
+    (
+        ((width * scale).round() as i32).max(1),
+        ((height * scale).round() as i32).max(1),
+    )
+}
+
+/// The dpi of the monitor that holds the rectangle.
+fn monitor_dpi(screen_rect: RECT) -> u32 {
+    // SAFETY: the rectangle is a valid out-parameter.
+    unsafe {
+        let monitor = windows::Win32::Graphics::Gdi::MonitorFromRect(
+            &screen_rect,
+            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+        );
+        if monitor.is_invalid() {
+            return 96;
+        }
+
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let result = windows::Win32::UI::HiDpi::GetDpiForMonitor(
+            monitor,
+            windows::Win32::UI::HiDpi::MDT_EFFECTIVE_DPI,
+            &mut dpi_x,
+            &mut dpi_y,
+        );
+        if result.is_ok() {
+            dpi_x.max(96)
+        } else {
+            96
+        }
+    }
+}
+
 /// Shows the toast window and keeps it alive until the fade-out is done.
 fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
     // SAFETY: the calls below are all made on the thread that owns the
@@ -148,15 +234,18 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
         });
 
         let title = wide("");
+        let dpi = monitor_dpi(screen_rect);
+        let (width, height) = toast_size(image, dpi);
         let window = CreateWindowExW(
-            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            // The thumbnail must not swallow the clicks of the user.
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
             class.name(),
             PCWSTR(title.as_ptr()),
             WS_POPUP,
             0,
             0,
-            TOAST_WIDTH,
-            TOAST_HEIGHT,
+            width,
+            height,
             None,
             None,
             Some(instance),
@@ -174,7 +263,7 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
 
         // Move the window to the bottom-right corner of its monitor, then show
         // it without taking the focus away from whatever the user is doing.
-        position_toast(window, screen_rect);
+        position_toast(window, screen_rect, dpi);
         // The window is painted with GDI, so it needs the plain alpha mode;
         // the fade then changes the alpha of the whole window.
         let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
@@ -200,7 +289,10 @@ fn run_toast(image: &BgraImage, screen_rect: RECT) -> Result<()> {
 
 /// Puts the toast in the bottom-right corner of the monitor that holds
 /// `screen_rect`.
-fn position_toast(window: HWND, screen_rect: RECT) {
+fn position_toast(window: HWND, screen_rect: RECT, dpi: u32) {
+    // The distance to the edge of the work area is given in DIP.
+    let margin = (TOAST_MARGIN_DIP * dpi as f32 / 96.0).round() as i32;
+
     // SAFETY: the window is valid.
     unsafe {
         let mut monitor = windows::Win32::Graphics::Gdi::MONITORINFO {
@@ -214,34 +306,41 @@ fn position_toast(window: HWND, screen_rect: RECT) {
             windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
         );
         if !monitor_handle.is_invalid()
-            && windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor_handle, &mut monitor).as_bool()
+            && windows::Win32::Graphics::Gdi::GetMonitorInfoW(monitor_handle, &mut monitor)
+                .as_bool()
         {
             let work = monitor.rcWork;
-            let left = work.right - TOAST_WIDTH - TOAST_MARGIN;
-            let top = work.bottom - TOAST_HEIGHT - TOAST_MARGIN;
+            let mut size = RECT::default();
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut size);
+            let left = work.right - (size.right - size.left) - margin;
+            let top = work.bottom - (size.bottom - size.top) - margin;
             let _ = SetWindowPos(
                 window,
                 Some(HWND_TOPMOST),
                 left,
                 top,
-                TOAST_WIDTH,
-                TOAST_HEIGHT,
-                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                0,
+                0,
+                windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                    | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
             );
             return;
         }
 
         // Without monitor information, fall back to the capture rectangle.
-        let left = screen_rect.right - TOAST_WIDTH - TOAST_MARGIN;
-        let top = screen_rect.bottom - TOAST_HEIGHT - TOAST_MARGIN;
+        let mut size = RECT::default();
+        let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(window, &mut size);
+        let left = screen_rect.right - (size.right - size.left) - margin;
+        let top = screen_rect.bottom - (size.bottom - size.top) - margin;
         let _ = SetWindowPos(
             window,
             Some(HWND_TOPMOST),
             left,
             top,
-            TOAST_WIDTH,
-            TOAST_HEIGHT,
-            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
         );
     }
 }
@@ -363,15 +462,18 @@ unsafe extern "system" fn toast_window_proc(
                     let toast = unsafe { &*(pointer as *const Toast) };
                     toast.shown_at.elapsed().as_millis() as u32
                 } else {
-                    TOAST_FADE_MS
+                    TOAST_VISIBLE_MS + TOAST_FADE_MS
                 };
-                if elapsed >= TOAST_FADE_MS {
+                let total = TOAST_VISIBLE_MS + TOAST_FADE_MS;
+                if elapsed >= total {
                     // The toast has been visible long enough.
                     unsafe {
                         let _ = DestroyWindow(window);
                     }
-                } else {
-                    let alpha = (255 * (TOAST_FADE_MS - elapsed) / TOAST_FADE_MS) as u8;
+                } else if elapsed >= TOAST_VISIBLE_MS {
+                    // The thumbnail stays fully visible for a second, then it
+                    // fades out.
+                    let alpha = (255 * (total - elapsed) / TOAST_FADE_MS) as u8;
                     unsafe {
                         let _ = SetLayeredWindowAttributes(window, COLORREF(0), alpha, LWA_ALPHA);
                         let _ = InvalidateRect(Some(window), None, false);

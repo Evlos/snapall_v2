@@ -587,3 +587,129 @@ mod hotkey_recording {
         );
     }
 }
+
+/// The effects that play after a screenshot was saved.
+///
+/// The shutter sound and the thumbnail are the visible proof that a
+/// screenshot was taken, so their parameters are pinned down here.
+mod save_effects {
+    use crate::image::BgraImage;
+    use crate::win::effects::{shutter_wav, toast_size};
+
+    /// The sample rate of the shutter sound.
+    const RATE: u32 = 44_100;
+
+    /// The samples of the WAV file, without the header.
+    fn samples(wav: &[u8]) -> Vec<i16> {
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+
+        let data = &wav[44..];
+        data.chunks_exact(2)
+            .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
+            .collect()
+    }
+
+    #[test]
+    fn the_shutter_sound_has_the_expected_wav_header() {
+        let wav = shutter_wav();
+
+        // 44100 Hz, 16 bit, mono.
+        assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1, "PCM");
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            RATE
+        );
+        assert_eq!(
+            u32::from_le_bytes([wav[28], wav[29], wav[30], wav[31]]),
+            RATE * 2,
+            "byte rate"
+        );
+        assert_eq!(u16::from_le_bytes([wav[32], wav[33]]), 2, "block align");
+        assert_eq!(
+            u16::from_le_bytes([wav[34], wav[35]]),
+            16,
+            "bits per sample"
+        );
+    }
+
+    #[test]
+    fn the_shutter_sound_is_120_milliseconds_long() {
+        let wav = shutter_wav();
+        let samples = samples(&wav);
+
+        assert_eq!(samples.len() as u32, RATE * 120 / 1000);
+        assert_eq!(wav.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn the_shutter_sound_has_two_clicks() {
+        let wav = shutter_wav();
+        let samples = samples(&wav);
+
+        let peak = |from_ms: u32, to_ms: u32| -> i16 {
+            let from = (RATE * from_ms / 1000) as usize;
+            let to = (RATE * to_ms / 1000) as usize;
+            samples[from..to]
+                .iter()
+                .fold(0i16, |peak, sample| peak.max(sample.abs()))
+        };
+
+        // The first click is at 0 ms, the second one at 55 ms.
+        let first = peak(0, 10);
+        let gap = peak(20, 45);
+        let second = peak(55, 65);
+
+        assert!(first > 0, "the first click is missing");
+        assert!(second > 0, "the second click is missing");
+        assert!(
+            gap * 4 < first,
+            "the gap between the two clicks must be quiet, gap={gap} first={first}"
+        );
+    }
+
+    #[test]
+    fn the_shutter_sound_is_normalised() {
+        let wav = shutter_wav();
+        let samples = samples(&wav);
+
+        let peak = samples
+            .iter()
+            .fold(0i16, |peak, sample| peak.max(sample.abs()));
+        // The peak is normalised to 92 % of the full scale.
+        assert!(
+            (peak as i32 - 30_146).abs() <= 2,
+            "the peak must be normalised, peak={peak}"
+        );
+    }
+
+    #[test]
+    fn the_thumbnail_is_scaled_by_the_dpi_of_the_monitor() {
+        let image = BgraImage::new(1920, 1080);
+
+        // At 100 % the thumbnail is at most 240 x 160 pixels.
+        assert_eq!(toast_size(&image, 96), (240, 135));
+
+        // At 200 % it is twice as big.
+        assert_eq!(toast_size(&image, 192), (480, 270));
+    }
+
+    #[test]
+    fn a_small_thumbnail_is_blown_up_at_most_twice() {
+        let image = BgraImage::new(100, 50);
+        assert_eq!(toast_size(&image, 96), (200, 100));
+    }
+
+    #[test]
+    fn a_large_thumbnail_is_shrunk_to_the_box() {
+        let image = BgraImage::new(4000, 3000);
+        let (width, height) = toast_size(&image, 96);
+        assert!(width <= 240, "the thumbnail is too wide: {width}");
+        assert!(height <= 160, "the thumbnail is too tall: {height}");
+        // The aspect ratio is kept.
+        assert_eq!(width, 213);
+        assert_eq!(height, 160);
+    }
+}

@@ -62,6 +62,28 @@ def be_dpi_aware():
 
 be_dpi_aware()
 dwmapi = ctypes.WinDLL("dwmapi", use_last_error=True)
+shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+
+class NOTIFYICONIDENTIFIER(ctypes.Structure):
+    """The description of a tray icon."""
+
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("hWnd", wt.HWND),
+        ("uID", wt.UINT),
+        ("guidItem", ctypes.c_byte * 16),
+    ]
+
+
+shell32.Shell_NotifyIconGetRect.argtypes = [
+    ctypes.POINTER(NOTIFYICONIDENTIFIER),
+    ctypes.POINTER(wt.RECT),
+]
+shell32.Shell_NotifyIconGetRect.restype = ctypes.c_long
+
+# The id of the tray icon of the app.
+TRAY_ICON_ID = 1
 
 user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
 user32.FindWindowW.restype = wt.HWND
@@ -203,6 +225,22 @@ def foreground_window():
     return user32.GetForegroundWindow()
 
 
+def tray_icon_rect(agent):
+    """The rectangle of the tray icon, if it is really in the tray."""
+    identifier = NOTIFYICONIDENTIFIER()
+    identifier.cbSize = ctypes.sizeof(NOTIFYICONIDENTIFIER)
+    identifier.hWnd = agent
+    identifier.uID = TRAY_ICON_ID
+
+    rect = wt.RECT()
+    result = shell32.Shell_NotifyIconGetRect(
+        ctypes.byref(identifier), ctypes.byref(rect)
+    )
+    if result != 0:
+        return None
+    return rect
+
+
 def press_print_screen():
     user32.keybd_event(VK_SNAPSHOT, 0, 0, 0)
     time.sleep(0.05)
@@ -292,6 +330,14 @@ def run_e2e(args):
             log("FAIL the-tray-window-appears")
             return 1
         log("PASS the-tray-window-appears")
+
+        # The icon has to be really in the tray, not only the window.
+        icon = tray_icon_rect(agent)
+        ok &= check_true(
+            "the-tray-icon-is-in-the-tray",
+            icon is not None and icon.right > icon.left and icon.bottom > icon.top,
+            "rect=%s" % ((icon.left, icon.top, icon.right, icon.bottom),),
+        )
 
         # Another application may own the hotkey (the original app does, for
         # example). The capture itself is then triggered through the tray

@@ -37,15 +37,6 @@ impl PickResult {
             PickResult::Element { info } => info.hwnd,
         }
     }
-
-    /// The rectangle of the result, in screen pixels.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub fn rect(&self) -> windows::Win32::Foundation::RECT {
-        match self {
-            PickResult::Window { info } => info.rect,
-            PickResult::Element { info } => info.rect,
-        }
-    }
 }
 
 /// A request to look at a point.

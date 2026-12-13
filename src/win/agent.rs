@@ -401,8 +401,16 @@ fn show_tray_menu(window: HWND) {
         }
     };
 
-    let region = wide(LABEL_REGION);
-    let active_window = wide(LABEL_ACTIVE_WINDOW);
+    // The menu shows the hotkeys behind the entries, like the original app.
+    let config = Settings::load();
+    let region = wide(&format!(
+        "{LABEL_REGION}\t{}",
+        crate::win::registry::format_hotkey((config.region_mods, config.region_vk))
+    ));
+    let active_window = wide(&format!(
+        "{LABEL_ACTIVE_WINDOW}\t{}",
+        crate::win::registry::format_hotkey((config.active_mods, config.active_vk))
+    ));
     let full = wide(LABEL_FULL);
     let settings = wide(LABEL_SETTINGS);
     let exit = wide(LABEL_EXIT);

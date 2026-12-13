@@ -713,3 +713,72 @@ mod save_effects {
         assert_eq!(height, 160);
     }
 }
+
+/// The helpers that the cropper and the save pipeline share.
+mod shared_helpers {
+    use crate::marks::{mark_segments, Mark, MarkKind};
+    use crate::win::process::sanitize_process_name;
+
+    #[test]
+    fn the_characters_that_may_not_be_in_a_folder_name_are_replaced() {
+        assert_eq!(sanitize_process_name("notepad"), "notepad");
+        assert_eq!(
+            sanitize_process_name("a<b>c:d\"e/f\\g|h?i*j"),
+            "a_b_c_d_e_f_g_h_i_j"
+        );
+        assert_eq!(sanitize_process_name("with\ttab"), "with_tab");
+    }
+
+    #[test]
+    fn a_rectangle_is_stroked_as_an_outline() {
+        let mark = Mark {
+            kind: MarkKind::Rect,
+            a: (10.0, 20.0),
+            b: (110.0, 60.0),
+            color: 0x0000_00FF,
+        };
+
+        let segments = mark_segments(mark);
+        assert_eq!(segments.len(), 4);
+        // The right and the bottom edge are exclusive, like in GDI.
+        assert_eq!(segments[0].from, (10.0, 20.0));
+        assert_eq!(segments[0].to, (109.0, 20.0));
+        assert_eq!(segments[1].to, (109.0, 59.0));
+        assert_eq!(segments[2].to, (10.0, 59.0));
+        assert_eq!(segments[3].to, (10.0, 20.0));
+    }
+
+    #[test]
+    fn an_arrow_is_a_shaft_with_two_barbs() {
+        let mark = Mark {
+            kind: MarkKind::Arrow,
+            a: (0.0, 0.0),
+            b: (100.0, 0.0),
+            color: 0x0000_00FF,
+        };
+
+        let segments = mark_segments(mark);
+        assert_eq!(segments.len(), 3);
+        assert_eq!(segments[0].from, (0.0, 0.0));
+        assert_eq!(segments[0].to, (100.0, 0.0));
+        // Both barbs start at the head of the arrow.
+        assert_eq!(segments[1].from, (100.0, 0.0));
+        assert_eq!(segments[2].from, (100.0, 0.0));
+        // They point backwards, one up and one down.
+        assert!(segments[1].to.0 < 100.0);
+        assert!(segments[2].to.0 < 100.0);
+        assert!(segments[1].to.1 < 0.0);
+        assert!(segments[2].to.1 > 0.0);
+    }
+
+    #[test]
+    fn a_too_small_mark_is_not_drawn() {
+        let mark = Mark {
+            kind: MarkKind::Rect,
+            a: (10.0, 10.0),
+            b: (10.5, 10.5),
+            color: 0x0000_00FF,
+        };
+        assert!(mark_segments(mark).is_empty());
+    }
+}

@@ -46,8 +46,28 @@ pub fn process_name_for_window(hwnd: isize) -> Option<String> {
         let path = String::from_utf16_lossy(&buffer[..length as usize]);
         Path::new(&path)
             .file_stem()
-            .map(|stem| stem.to_string_lossy().into_owned())
+            .map(|stem| sanitize_process_name(&stem.to_string_lossy()))
     }
+}
+
+/// Replaces the characters that may not be part of a file name.
+///
+/// The name of the process is used as a folder name, and a process may be
+/// called anything.
+pub fn sanitize_process_name(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|character| {
+            if matches!(character, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                || (character as u32) < 0x20
+            {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    sanitized
 }
 
 /// The foreground window handle, as a raw `HWND` value.

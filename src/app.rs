@@ -71,6 +71,15 @@ pub fn run() -> Result<()> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .replace(agent);
 
+    // The first run gets a hint about the hotkeys, so that the user knows
+    // that the app is running in the background.
+    if !crate::win::registry::first_run_shown() {
+        crate::win::registry::set_first_run_shown();
+        crate::win::agent::notify(
+            "SnapAll 已在后台运行：Alt+Shift+F 区域截图，Print Screen 活动窗口截图。",
+        );
+    }
+
     gpui_platform::application()
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {

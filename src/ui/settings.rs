@@ -8,7 +8,7 @@
 //! The dialog runs on its own thread and blocks until it is closed, so that
 //! the app can apply the result.
 
-use crate::win::registry::{Settings, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+use crate::win::registry::{format_hotkey, Settings, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use anyhow::Result;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,9 +19,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::Dialogs::{
     ChooseColorW, CHOOSECOLORW, CC_FULLOPEN, CC_RGBINIT,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, MapVirtualKeyW, SetFocus, MAP_VIRTUAL_KEY_TYPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
 use windows::Win32::System::Com::CoTaskMemFree;
 use windows::Win32::UI::Shell::{
     SHBrowseForFolderW, SHGetPathFromIDListW, BIF_RETURNONLYFSDIRS, BROWSEINFOW,
@@ -738,60 +736,6 @@ unsafe fn set_check(control: HWND, checked: bool) {
 unsafe fn check_of(control: HWND) -> bool {
     let result = unsafe { SendMessageW(control, BM_GETCHECK, None, Some(LPARAM(0))) };
     result.0 == 1
-}
-
-/// Formats a hotkey for display, for example "Alt+Shift+F".
-fn format_hotkey((mods, key): (u32, u32)) -> String {
-    let mut parts = Vec::new();
-    if mods & MOD_CONTROL != 0 {
-        parts.push("Ctrl");
-    }
-    if mods & MOD_ALT != 0 {
-        parts.push("Alt");
-    }
-    if mods & MOD_SHIFT != 0 {
-        parts.push("Shift");
-    }
-    if mods & MOD_WIN != 0 {
-        parts.push("Win");
-    }
-
-    let name = key_name(key);
-    if name.is_empty() {
-        return parts.join("+");
-    }
-    parts.push(&name);
-    parts.join("+")
-}
-
-/// The name of a virtual key, for the hotkey display.
-fn key_name(key: u32) -> String {
-    if (0x41..=0x5A).contains(&key) {
-        return ((key as u8) as char).to_string();
-    }
-    match key {
-        0x2C => "PrintScreen".into(),
-        0x70..=0x7B => format!("F{}", key - 0x6F),
-        0x20 => "Space".into(),
-        0x0D => "Enter".into(),
-        0x1B => "Esc".into(),
-        0x09 => "Tab".into(),
-        0x25 => "Left".into(),
-        0x26 => "Up".into(),
-        0x27 => "Right".into(),
-        0x28 => "Down".into(),
-        _ => {
-            // Anything else is shown as its translated character, which at
-            // least tells the user roughly which key it is.
-            // SAFETY: MapVirtualKeyW only translates a key code.
-            let name = unsafe { MapVirtualKeyW(key, MAP_VIRTUAL_KEY_TYPE(0)) };
-            if name == 0 {
-                String::new()
-            } else {
-                (name as u8 as char).to_string()
-            }
-        }
-    }
 }
 
 /// Centres the window on the screen.

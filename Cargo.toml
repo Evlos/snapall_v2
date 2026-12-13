@@ -5,10 +5,15 @@ edition = "2021"
 rust-version = "1.85"
 
 [dependencies]
-gpui = { version = "0.3.0", default-features = false }
+# The font and the embedded manifest are needed on Windows; they are listed
+# explicitly, so that the build does not depend on the default features of
+# another crate.
+gpui = { version = "0.3.0", default-features = false, features = [
+    "font-kit",
+    "windows-manifest",
+] }
 gpui_platform = "0.3.0"
 anyhow = "1"
-futures = "0.3"
 image = "0.25"
 smallvec = "1"
 raw-window-handle = "0.6"
@@ -29,6 +34,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls_Dialogs",
@@ -37,6 +43,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_WindowsAndMessaging",
+    "Wdk_System_SystemServices",
 ] }
 
 [build-dependencies]

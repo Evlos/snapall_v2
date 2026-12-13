@@ -6,6 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+use windows::Win32::UI::Input::KeyboardAndMouse::{MapVirtualKeyW, MAP_VIRTUAL_KEY_TYPE};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
     HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
@@ -143,6 +144,66 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Formats a hotkey for display, for example "Alt+Shift+F".
+///
+/// The name of the key comes from a built-in table, because
+/// `GetKeyNameTextW` returns 0 for every key on some systems.
+pub fn format_hotkey((mods, key): (u32, u32)) -> String {
+    if key == 0 {
+        return "未设置".to_string();
+    }
+
+    let mut parts = Vec::new();
+    if mods & MOD_CONTROL != 0 {
+        parts.push("Ctrl");
+    }
+    if mods & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mods & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mods & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+
+    let name = key_name(key);
+    if !name.is_empty() {
+        parts.push(&name);
+    }
+    parts.join("+")
+}
+
+/// The name of a virtual key, for the hotkey display.
+pub fn key_name(key: u32) -> String {
+    if (0x41..=0x5A).contains(&key) {
+        return ((key as u8) as char).to_string();
+    }
+    match key {
+        0x2C => "PrintScreen".into(),
+        0x70..=0x7B => format!("F{}", key - 0x6F),
+        0x20 => "Space".into(),
+        0x0D => "Enter".into(),
+        0x1B => "Esc".into(),
+        0x09 => "Tab".into(),
+        0x25 => "Left".into(),
+        0x26 => "Up".into(),
+        0x27 => "Right".into(),
+        0x28 => "Down".into(),
+        _ => {
+            // Anything else is shown as its translated character, which at
+            // least tells the user roughly which key it is.
+            // SAFETY: MapVirtualKeyW only translates a key code.
+            let name = unsafe { MapVirtualKeyW(key, MAP_VIRTUAL_KEY_TYPE(0)) };
+            if name == 0 {
+                String::new()
+            } else {
+                (name as u8 as char).to_string()
+            }
+        }
+    }
+}
+
 /// Reads a `REG_DWORD` value. `None` means "not there" or "not readable".
 fn read_dword(name: &str) -> Option<u32> {
     let subkey = wide(REG_SUBKEY);
@@ -266,6 +327,16 @@ fn write_value(name: &str, value_type: REG_VALUE_TYPE, data: &[u8]) -> Result<()
         ));
     }
     Ok(())
+}
+
+/// Whether the hint for the first run has been shown already.
+pub fn first_run_shown() -> bool {
+    read_dword("FirstRunShown").is_some_and(|value| value != 0)
+}
+
+/// Remembers that the hint for the first run has been shown.
+pub fn set_first_run_shown() {
+    let _ = write_dword("FirstRunShown", 1);
 }
 
 fn write_dword(name: &str, value: u32) -> Result<()> {

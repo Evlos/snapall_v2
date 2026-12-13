@@ -340,6 +340,23 @@ pub enum ToolButton {
     Cancel,
 }
 
+impl ToolButton {
+    /// The name of the button, shown as a tooltip.
+    fn label(&self) -> &'static str {
+        match self {
+            ToolButton::Color => "标注颜色",
+            ToolButton::Arrow => "箭头标注",
+            ToolButton::Rect => "矩形标注",
+            ToolButton::Undo => "撤销",
+            ToolButton::Redo => "重做",
+            ToolButton::Save => "保存",
+            ToolButton::Copy => "复制到剪贴板",
+            ToolButton::Float => "悬浮",
+            ToolButton::Cancel => "取消",
+        }
+    }
+}
+
 /// All nine buttons, in drawing order.
 pub const BUTTONS: [ToolButton; 9] = [
     ToolButton::Color,
@@ -479,6 +496,11 @@ pub struct Cropper {
     ready: bool,
     /// A temporary hint that replaces the default one for a few seconds.
     hint: Option<(String, Instant)>,
+    /// The window that was in front before the cropper opened.
+    ///
+    /// The cropper takes the focus, and the user gets it back when the
+    /// cropper closes.
+    previous_foreground: Option<isize>,
 }
 
 /// Opens the cropper over the given capture.
@@ -522,6 +544,7 @@ pub fn open(cx: &mut App, capture: CapturedScreen, process_name: String) {
         frame: 0,
         ready: false,
         hint: None,
+        previous_foreground: crate::win::process::foreground_window(),
     };
 
     cx.open_window(
@@ -702,6 +725,37 @@ impl Cropper {
         pick_toolbar_rect(self.region, width, height, tb_width, tb_height)
     }
 
+    /// The index of the button the mouse hovers over.
+    fn hovered_button_index(&self) -> Option<usize> {
+        let hover = self.hover?;
+        BUTTONS.iter().position(|button| *button == hover)
+    }
+
+    /// The rectangle of the tooltip, in capture-local device pixels.
+    ///
+    /// The tooltip sits above the toolbar, centred on the button.
+    fn tooltip_rect(&self) -> Option<CropRegion> {
+        let index = self.hovered_button_index()?;
+        let button = self.button_rect(index);
+        let toolbar = self.toolbar_rect();
+
+        let text = self.hover?.label();
+        let characters = text.chars().count() as f32;
+        let width = ((characters * BUBBLE_CHAR_WIDTH + BUBBLE_PADDING) as i32).max(48);
+        let height = BUBBLE_HEIGHT as i32;
+
+        let center = (button.left + button.right) / 2;
+        let left = (center - width / 2).clamp(0, self.capture_size().0 - width);
+        let top = (toolbar.top - height - 4).max(0);
+
+        Some(CropRegion {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        })
+    }
+
     /// The rectangle of a toolbar button, in capture-local device pixels.
     fn button_rect(&self, index: usize) -> CropRegion {
         let panel = self.toolbar_rect();
@@ -731,6 +785,17 @@ impl Cropper {
         crate::pipeline::render_region(&self.capture, region.to_rect(), &self.marks)
     }
 
+    /// The selection in screen coordinates, for the save effects.
+    fn selection_screen_rect(&self) -> RECT {
+        let region = self.effective_region();
+        RECT {
+            left: self.capture.origin_x + region.left,
+            top: self.capture.origin_y + region.top,
+            right: self.capture.origin_x + region.right,
+            bottom: self.capture.origin_y + region.bottom,
+        }
+    }
+
     /// Saves the current selection to disk and to the clipboard.
     fn save(&mut self, window: &mut Window) {
         let region = self.effective_region();
@@ -746,19 +811,14 @@ impl Cropper {
             }
         };
 
-        let screen_rect = RECT {
-            left: self.capture.origin_x + region.left,
-            top: self.capture.origin_y + region.top,
-            right: self.capture.origin_x + region.right,
-            bottom: self.capture.origin_y + region.bottom,
-        };
+        let screen_rect = self.selection_screen_rect();
 
         match publish_image(&image, &self.process_name, &self.settings, screen_rect) {
             Ok(path) => eprintln!("[snapall] saved {}", path.display()),
             Err(error) => eprintln!("[snapall] the screenshot could not be saved: {error}"),
         }
 
-        window.remove_window();
+        self.close(window);
     }
 
     /// Copies the current selection to the clipboard without saving it.
@@ -782,9 +842,17 @@ impl Cropper {
             // The copy does not write a file, so there is no shutter sound;
             // the balloon tells the user that the clipboard has the picture.
             crate::win::agent::notify("已复制到剪贴板");
+
+            // The original app shows the thumbnail as well, so that the user
+            // sees what was copied.
+            if let Err(error) =
+                crate::win::effects::show_save_thumbnail(&image, self.selection_screen_rect())
+            {
+                eprintln!("[snapall] warning: the thumbnail could not be shown: {error}");
+            }
         }
 
-        window.remove_window();
+        self.close(window);
     }
 
     /// Shows the selection in the floating reference window.
@@ -803,7 +871,7 @@ impl Cropper {
         };
 
         crate::ui::floating::show(image, self.process_name.clone());
-        window.remove_window();
+        self.close(window);
     }
 
     /// Handles a mouse press.
@@ -1017,7 +1085,7 @@ impl Cropper {
             ToolButton::Save => self.save(window),
             ToolButton::Copy => self.copy(window),
             ToolButton::Float => self.float(window),
-            ToolButton::Cancel => window.remove_window(),
+            ToolButton::Cancel => self.close(window),
         }
     }
 
@@ -1034,7 +1102,7 @@ impl Cropper {
                 // in absolute screen coordinates, and cancelling the
                 // selection is a step that can be undone.
                 if !self.cancel_selection() {
-                    window.remove_window();
+                    self.close(window);
                 }
             }
             "z" if control && key.modifiers.shift => self.redo(),
@@ -1044,6 +1112,21 @@ impl Cropper {
             "enter" => self.save(window),
             _ => {}
         }
+    }
+
+    /// Closes the cropper and gives the focus back to the window that had it.
+    fn close(&mut self, window: &mut Window) {
+        if let Some(previous) = self.previous_foreground.take() {
+            // SAFETY: the handle comes from the window manager.
+            let previous = windows::Win32::Foundation::HWND(previous as *mut core::ffi::c_void);
+            if !previous.is_invalid() {
+                // SAFETY: the window is still alive.
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(previous);
+                }
+            }
+        }
+        window.remove_window();
     }
 
     /// Shows a temporary hint at the bottom of the screen.
@@ -1192,6 +1275,8 @@ impl Render for Cropper {
         let can_redo = self.can_redo();
         let bubble = self.bubble_rect(scale);
         let bubble_text = self.bubble_text();
+        let tooltip = self.tooltip_rect();
+        let tooltip_text = self.hover.map(|button| button.label());
 
         // The image and the overlay canvas have to cover the same area, so
         // both are positioned absolutely inside the root element.
@@ -1297,6 +1382,22 @@ impl Render for Cropper {
                     .text_color(gpui::rgba(0xe1e1e8ff))
                     .text_size(px(BUBBLE_FONT))
                     .child(gpui::SharedString::from(bubble_text.unwrap_or_default())),
+            )
+            // The tooltip of the toolbar button the mouse hovers over.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(tooltip.map(|t| t.left as f32).unwrap_or(0.0) / scale))
+                    .top(px(tooltip.map(|t| t.top as f32).unwrap_or(0.0) / scale))
+                    .w(px(tooltip.map(|t| t.width() as f32).unwrap_or(0.0) / scale))
+                    .h(px(tooltip.map(|t| t.height() as f32).unwrap_or(0.0) / scale))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x26262afe))
+                    .text_color(gpui::rgba(0xe1e1e8ff))
+                    .text_size(px(12.0))
+                    .child(gpui::SharedString::from(tooltip_text.unwrap_or_default())),
             )
     }
 }
@@ -1583,52 +1684,21 @@ fn draw_frame(window: &mut Window, region: CropRegion, color: gpui::Hsla, scale:
 }
 
 /// Paints one annotation.
+///
+/// The geometry comes from the same place the saved image uses, so that the
+/// preview and the file cannot drift apart.
 fn paint_mark(window: &mut Window, mark: &Mark, scale: f32) {
     let color = colorref_to_rgba(mark.color);
-    let (ax, ay) = mark.a;
-    let (bx, by) = mark.b;
     let to = |value: f32| px(value / scale);
 
-    match mark.kind {
-        MarkKind::Rect => {
-            let left = ax.min(bx);
-            let top = ay.min(by);
-            let right = ax.max(bx);
-            let bottom = ay.max(by);
-            window.paint_quad(gpui::PaintQuad {
-                bounds: Bounds {
-                    origin: gpui::point(to(left), to(top)),
-                    size: gpui::size(to(right - left), to(bottom - top)),
-                },
-                corner_radii: Corners::all(px(0.0)),
-                background: gpui::rgba(0x00000000).into(),
-                border_widths: Edges::all(px(3.0 / scale)),
-                border_color: color.into(),
-                border_style: gpui::BorderStyle::Solid,
-            });
-        }
-        MarkKind::Arrow => {
-            let mut builder = gpui::PathBuilder::stroke(px(3.0 / scale));
-            builder.move_to(gpui::point(to(ax), to(ay)));
-            builder.line_to(gpui::point(to(bx), to(by)));
+    let mut builder = gpui::PathBuilder::stroke(px(crate::marks::PEN_WIDTH / scale));
+    for segment in crate::marks::mark_segments(*mark) {
+        builder.move_to(gpui::point(to(segment.from.0), to(segment.from.1)));
+        builder.line_to(gpui::point(to(segment.to.0), to(segment.to.1)));
+    }
 
-            let dx = bx - ax;
-            let dy = by - ay;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 3.0 {
-                let (ux, uy) = (dx / len, dy / len);
-                let head = 16.0f32.min(7.0f32.max(len * 0.30));
-                for sign in [1.0f32, -1.0] {
-                    let (rx, ry) = rotate(ux, uy, 0.45 * sign);
-                    builder.move_to(gpui::point(to(bx), to(by)));
-                    builder.line_to(gpui::point(to(bx - head * rx), to(by - head * ry)));
-                }
-            }
-
-            if let Ok(path) = builder.build() {
-                window.paint_path(path, color);
-            }
-        }
+    if let Ok(path) = builder.build() {
+        window.paint_path(path, color);
     }
 }
 
@@ -1865,12 +1935,6 @@ fn paint_button_icon(
             }
         }
     }
-}
-
-/// Rotates a vector by `angle` radians (counter-clockwise).
-fn rotate(vx: f32, vy: f32, angle: f32) -> (f32, f32) {
-    let (s, c) = angle.sin_cos();
-    (vx * c - vy * s, vx * s + vy * c)
 }
 
 /// Converts a Win32 `COLORREF` (0x00BBGGRR) to a GPUI colour.

@@ -6,7 +6,7 @@ use tiny_skia::{
 };
 
 /// Pen width used by the original GDI drawing code.
-const PEN_WIDTH: f32 = 3.0;
+pub const PEN_WIDTH: f32 = 3.0;
 
 /// The kind of annotation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +25,89 @@ pub struct Mark {
     pub b: (f32, f32),
     /// Colour as a Win32 `COLORREF` (0x00BBGGRR).
     pub color: u32,
+}
+
+/// A straight line of a mark.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkSegment {
+    /// The start of the line, in device pixels.
+    pub from: (f32, f32),
+    /// The end of the line, in device pixels.
+    pub to: (f32, f32),
+}
+
+/// The geometry of a mark: the lines that have to be drawn.
+///
+/// The preview on the screen and the saved image both use this, so that the
+/// two cannot drift apart. The geometry follows the original `DrawMark` and
+/// `DrawArrow`: a rectangle is stroked as an outline, an arrow is a shaft
+/// from `a` to `b` plus two barbs at `b`.
+pub fn mark_segments(mark: Mark) -> Vec<MarkSegment> {
+    let (ax, ay) = (mark.a.0, mark.a.1);
+    let (bx, by) = (mark.b.0, mark.b.1);
+    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+        return Vec::new();
+    }
+
+    match mark.kind {
+        MarkKind::Rect => {
+            let left = ax.min(bx);
+            let top = ay.min(by);
+            let right = ax.max(bx);
+            let bottom = ay.max(by);
+            if right - left < 1.0 || bottom - top < 1.0 {
+                return Vec::new();
+            }
+            // GDI device coordinates address pixel corners, and tiny-skia uses
+            // the same convention, so the mark coordinates are used as they
+            // are. GDI's `Rectangle` treats the right and bottom edges as
+            // exclusive, hence the `-1` there.
+            vec![
+                MarkSegment {
+                    from: (left, top),
+                    to: (right - 1.0, top),
+                },
+                MarkSegment {
+                    from: (right - 1.0, top),
+                    to: (right - 1.0, bottom - 1.0),
+                },
+                MarkSegment {
+                    from: (right - 1.0, bottom - 1.0),
+                    to: (left, bottom - 1.0),
+                },
+                MarkSegment {
+                    from: (left, bottom - 1.0),
+                    to: (left, top),
+                },
+            ]
+        }
+        MarkKind::Arrow => {
+            let mut segments = vec![MarkSegment {
+                from: (ax, ay),
+                to: (bx, by),
+            }];
+
+            let dx = bx - ax;
+            let dy = by - ay;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len > 3.0 {
+                let (ux, uy) = (dx / len, dy / len);
+                let head_len = 16.0f32.min(7.0f32.max(len * 0.30));
+                const ANGLE: f32 = 0.45;
+                for sign in [1.0f32, -1.0] {
+                    let (rx, ry) = rotate(ux, uy, ANGLE * sign);
+                    // The original truncates the barb end point to whole pixels.
+                    let ex = (bx - head_len * rx).trunc();
+                    let ey = (by - head_len * ry).trunc();
+                    segments.push(MarkSegment {
+                        from: (bx, by),
+                        to: (ex, ey),
+                    });
+                }
+            }
+            segments
+        }
+    }
 }
 
 /// Rasterises the marks onto the image, in place.
@@ -80,57 +163,18 @@ pub fn draw_marks(image: &mut BgraImage, marks: &[Mark]) {
 }
 
 /// Builds the stroked outline of a mark.
-///
-/// GDI device coordinates address pixel corners, and tiny-skia uses the same
-/// convention, so the mark coordinates are used as they are. GDI's
-/// `Rectangle` treats the right and bottom edges as exclusive, hence the
-/// `-1` there.
 fn build_path(mark: Mark) -> Option<tiny_skia::Path> {
-    let (ax, ay) = (mark.a.0, mark.a.1);
-    let (bx, by) = (mark.b.0, mark.b.1);
-    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+    let segments = mark_segments(mark);
+    if segments.is_empty() {
         return None;
     }
 
-    let mut pb = PathBuilder::new();
-    match mark.kind {
-        MarkKind::Rect => {
-            let left = ax.min(bx);
-            let top = ay.min(by);
-            let right = ax.max(bx);
-            let bottom = ay.max(by);
-            if right - left < 1.0 || bottom - top < 1.0 {
-                return None;
-            }
-            pb.move_to(left, top);
-            pb.line_to(right - 1.0, top);
-            pb.line_to(right - 1.0, bottom - 1.0);
-            pb.line_to(left, bottom - 1.0);
-            pb.close();
-        }
-        MarkKind::Arrow => {
-            pb.move_to(ax, ay);
-            pb.line_to(bx, by);
-
-            let dx = bx - ax;
-            let dy = by - ay;
-            let len = (dx * dx + dy * dy).sqrt();
-            if len > 3.0 {
-                let (ux, uy) = (dx / len, dy / len);
-                let head_len = 16.0f32.min(7.0f32.max(len * 0.30));
-                const ANGLE: f32 = 0.45;
-                for sign in [1.0f32, -1.0] {
-                    let (rx, ry) = rotate(ux, uy, ANGLE * sign);
-                    // The original truncates the barb end point to whole pixels.
-                    let ex = (bx - head_len * rx).trunc();
-                    let ey = (by - head_len * ry).trunc();
-                    pb.move_to(bx, by);
-                    pb.line_to(ex, ey);
-                }
-            }
-        }
+    let mut builder = PathBuilder::new();
+    for segment in segments {
+        builder.move_to(segment.from.0, segment.from.1);
+        builder.line_to(segment.to.0, segment.to.1);
     }
-    pb.finish()
+    builder.finish()
 }
 
 /// Rotates a vector by `angle` radians (counter-clockwise).

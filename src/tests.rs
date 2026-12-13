@@ -552,14 +552,15 @@ mod hotkey_recording {
         let _ = unsafe { SetFocus(Some(button)) };
 
         // The system posts the key press to the queue of the thread that owns
-        // the focused window. The virtual key code travels in the low byte of
-        // the message parameters, exactly like a real key press.
+        // the focused window: the virtual key code is the message's wParam,
+        // the parameters hold the repeat count (1), the scan code and the key
+        // state flags.
         let posted = unsafe {
             PostThreadMessageW(
                 GetCurrentThreadId(),
                 WM_KEYDOWN,
                 WPARAM(VK_F9 as usize),
-                LPARAM(VK_F9 as isize),
+                LPARAM(1),
             )
         };
         assert!(posted.is_ok(), "the key press could not be posted");
@@ -573,7 +574,8 @@ mod hotkey_recording {
                 break;
             }
             if message.message == WM_KEYDOWN {
-                recorded = Some((message.lParam.0 & 0xFF) as u32);
+                // The virtual key code is the wParam, not the parameters.
+                recorded = Some((message.wParam.0 & 0xFF) as u32);
                 break;
             }
             let _ = unsafe { TranslateMessage(&message) };

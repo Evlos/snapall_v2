@@ -571,8 +571,9 @@ unsafe fn record_hotkey(window: HWND, message: &MSG) {
         return;
     };
 
-    // The virtual key code is in the low byte of the message parameters.
-    let virtual_key = (message.lParam.0 & 0xFF) as u32;
+    // The virtual key code is the message's wParam; the lParam holds the
+    // repeat count, the scan code and the key state flags.
+    let virtual_key = (message.wParam.0 & 0xFF) as u32;
 
     if virtual_key == 0x1B {
         // The escape key cancels the recording.

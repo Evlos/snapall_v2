@@ -179,7 +179,9 @@ fn pick() -> i32 {
     let point = (cursor.x, cursor.y);
     println!("INFO the mouse is at {x},{y}", x = point.0, y = point.1);
 
+    let started = std::time::Instant::now();
     let window = crate::pick::window::pick_window(point);
+    println!("INFO the window was found in {:?}", started.elapsed());
     match &window {
         Some(info) => println!(
             "INFO window hwnd={} rect={:?} title={:?}",
@@ -189,10 +191,12 @@ fn pick() -> i32 {
     }
     report.check("a-window-is-found", window.is_some());
 
+    let started = std::time::Instant::now();
     let element = match &window {
         Some(info) => crate::pick::element::pick_element(info.hwnd, point, info.rect),
         None => None,
     };
+    println!("INFO the element was found in {:?}", started.elapsed());
     match &element {
         Some(info) => println!(
             "INFO element hwnd={} rect={:?} name={:?} kind={:?}",

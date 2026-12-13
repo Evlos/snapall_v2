@@ -39,11 +39,23 @@ struct Search {
     /// The point of the mouse, in screen pixels.
     point: (i32, i32),
     /// The window that was found.
-    found: Option<WindowInfo>,
+    found: Option<HWND>,
 }
 
 /// The window under the point, the topmost one first.
 pub fn pick_window(point: (i32, i32)) -> Option<WindowInfo> {
+    let window = window_under_point(point)?;
+    window_info(window)
+}
+
+/// The window under the point, without asking it for its title.
+///
+/// The title of a window of another application is fetched with a message
+/// that the other application has to answer: asking every window of the
+/// desktop for its title while looking for one of them takes seconds. So the
+/// scan only looks at the cheap properties, and the title is fetched once the
+/// window is found.
+fn window_under_point(point: (i32, i32)) -> Option<HWND> {
     let mut search = Search { point, found: None };
 
     // SAFETY: the search is a valid out-parameter and the callback only
@@ -87,13 +99,19 @@ unsafe extern "system" fn collect_all(window: HWND, data: LPARAM) -> BOOL {
 unsafe extern "system" fn collect(window: HWND, data: LPARAM) -> BOOL {
     let search = &mut *(data.0 as *mut Search);
 
-    if let Some(info) = window_info(window) {
-        if contains(info.rect, search.point) {
-            search.found = Some(info);
-            // The windows are enumerated from the topmost one down, so the
-            // first hit is the right one.
-            return FALSE;
-        }
+    // Only the cheap properties are looked at: the title of a window of
+    // another application is expensive.
+    if !may_be_suggested(window) {
+        return TRUE;
+    }
+    let Some(rect) = crate::win::window::window_bounds(window) else {
+        return TRUE;
+    };
+    if contains(rect, search.point) {
+        search.found = Some(window);
+        // The windows are enumerated from the topmost one down, so the first
+        // hit is the right one.
+        return FALSE;
     }
 
     TRUE
@@ -104,28 +122,36 @@ pub fn contains(rect: RECT, point: (i32, i32)) -> bool {
     point.0 >= rect.left && point.0 < rect.right && point.1 >= rect.top && point.1 < rect.bottom
 }
 
-/// The information about the window, if it may be suggested.
-fn window_info(window: HWND) -> Option<WindowInfo> {
+/// Whether the window may be suggested at all.
+///
+/// These checks are cheap: they do not send a message to another
+/// application.
+fn may_be_suggested(window: HWND) -> bool {
     if window.is_invalid() {
-        return None;
+        return false;
     }
 
     // Our own windows are never a suggestion; asking one of them for its
     // title would even send a message to this thread.
     if crate::win::window::is_own_process(window) {
-        return None;
+        return false;
     }
 
     // SAFETY: the handle comes from the window manager.
     if !unsafe { IsWindowVisible(window) }.as_bool() {
-        return None;
+        return false;
     }
     // SAFETY: the handle comes from the window manager.
     if unsafe { IsIconic(window) }.as_bool() {
-        return None;
+        return false;
     }
 
-    if is_shell_surface(window) {
+    !is_shell_surface(window)
+}
+
+/// The information about the window, if it may be suggested.
+fn window_info(window: HWND) -> Option<WindowInfo> {
+    if !may_be_suggested(window) {
         return None;
     }
 

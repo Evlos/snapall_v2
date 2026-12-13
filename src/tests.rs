@@ -1147,7 +1147,16 @@ mod element_picking {
             panic!("the test window could not be created");
         };
 
-        let element = pick_element(hwnd, point, host);
+        // The window may need a moment before the accessibility tree shows
+        // its children, so the pick is repeated for a while.
+        let mut element = None;
+        for _ in 0..40 {
+            element = pick_element(hwnd, point, host);
+            if element.is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         assert!(
             element.is_some(),
             "the element under the mouse was not found"
@@ -1159,6 +1168,53 @@ mod element_picking {
             element.rect.right - element.rect.left <= host.right - host.left,
             "the element is bigger than the window: {:?}",
             element.rect
+        );
+    }
+}
+
+/// The background picker.
+mod picker {
+    use crate::pick::Picker;
+
+    #[test]
+    fn the_picker_finds_a_window_in_the_background() {
+        // The picker skips the windows of its own process, so it needs a
+        // window of another application.
+        let windows = crate::pick::window::list_windows();
+        if windows.is_empty() {
+            // There is no other application on the screen.
+            return;
+        }
+        let target = &windows[0];
+        let point = (
+            (target.rect.left + target.rect.right) / 2,
+            (target.rect.top + target.rect.bottom) / 2,
+        );
+
+        // The direct call has to work, otherwise the test is meaningless.
+        let direct = crate::pick::window::pick_window(point);
+        assert!(
+            direct.is_some(),
+            "the window under the point was not found directly either"
+        );
+
+        let picker = Picker::start();
+        picker.request(point);
+
+        let mut found = None;
+        for _ in 0..60 {
+            if let Some(result) = picker.try_next() {
+                found = Some(result);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        let found = found.expect("the picker did not find anything");
+        assert_eq!(
+            found.hwnd(),
+            target.hwnd,
+            "the picker found another window"
         );
     }
 }

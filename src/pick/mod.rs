@@ -28,6 +28,26 @@ pub enum PickResult {
     Element { info: element::ElementInfo },
 }
 
+impl PickResult {
+    /// The window the result belongs to.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn hwnd(&self) -> isize {
+        match self {
+            PickResult::Window { info } => info.hwnd,
+            PickResult::Element { info } => info.hwnd,
+        }
+    }
+
+    /// The rectangle of the result, in screen pixels.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn rect(&self) -> windows::Win32::Foundation::RECT {
+        match self {
+            PickResult::Window { info } => info.rect,
+            PickResult::Element { info } => info.rect,
+        }
+    }
+}
+
 /// A request to look at a point.
 #[derive(Clone, Copy, Debug)]
 struct Request {
@@ -157,7 +177,8 @@ fn window_worker(
             request = newer;
         }
         if let Some(info) = window::pick_window(request.point) {
-            let _ = results.send(PickResult::Window { info });
+            // The channel is unbounded, so this never fails.
+            let _ = results.try_send(PickResult::Window { info });
         }
     }
 }

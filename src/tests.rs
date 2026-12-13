@@ -782,3 +782,104 @@ mod shared_helpers {
         assert!(mark_segments(mark).is_empty());
     }
 }
+
+/// The rules of the recognition.
+mod recognition {
+    use crate::pick::element::{clip_to, is_better, ElementInfo};
+    use crate::pick::window::contains;
+    use crate::ui::cropper::subtract;
+    use windows::Win32::Foundation::RECT;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    fn element(left: i32, top: i32, right: i32, bottom: i32) -> ElementInfo {
+        ElementInfo {
+            hwnd: 1,
+            rect: rect(left, top, right, bottom),
+            name: "test".to_string(),
+            kind: "元素".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_point_is_inside_a_rectangle() {
+        assert!(contains(rect(10, 10, 20, 20), (10, 10)));
+        assert!(contains(rect(10, 10, 20, 20), (19, 19)));
+        // The right and the bottom edge belong to the next rectangle.
+        assert!(!contains(rect(10, 10, 20, 20), (20, 20)));
+        assert!(!contains(rect(10, 10, 20, 20), (9, 10)));
+    }
+
+    #[test]
+    fn the_smaller_element_wins() {
+        let big = element(0, 0, 400, 300);
+        let small = element(10, 10, 200, 100);
+
+        assert!(is_better(&small, &None));
+        assert!(is_better(&small, &Some(big.clone())));
+        // The bigger one does not replace the smaller one.
+        assert!(!is_better(&big, &Some(small.clone())));
+        // The same size is fine as well.
+        assert!(is_better(&small.clone(), &Some(small)));
+    }
+
+    #[test]
+    fn an_element_is_clipped_to_the_visible_area_of_its_window() {
+        // A page that has to be scrolled: only the visible part counts.
+        let clipped = clip_to(rect(0, 0, 1200, 5000), rect(0, 0, 1200, 600));
+        assert_eq!(clipped, rect(0, 0, 1200, 600));
+    }
+
+    #[test]
+    fn the_recognised_element_is_not_dimmed() {
+        // The veil is the whole screen, the element is a hole in it.
+        let screen = crate::ui::cropper::CropRegion {
+            left: 0,
+            top: 0,
+            right: 1000,
+            bottom: 800,
+        };
+        let hole = crate::ui::cropper::CropRegion {
+            left: 100,
+            top: 100,
+            right: 300,
+            bottom: 200,
+        };
+
+        let pieces = subtract(screen, hole);
+        // Above, below, left and right of the hole.
+        assert_eq!(pieces.len(), 4);
+
+        let covered: i64 = pieces
+            .iter()
+            .map(|piece| (piece.width() as i64) * (piece.height() as i64))
+            .sum();
+        let total = (screen.width() as i64) * (screen.height() as i64);
+        let hole_area = (hole.width() as i64) * (hole.height() as i64);
+        assert_eq!(covered, total - hole_area);
+    }
+
+    #[test]
+    fn a_rectangle_without_a_hole_stays_as_it_is() {
+        let screen = crate::ui::cropper::CropRegion {
+            left: 0,
+            top: 0,
+            right: 100,
+            bottom: 100,
+        };
+        let hole = crate::ui::cropper::CropRegion {
+            left: 200,
+            top: 200,
+            right: 300,
+            bottom: 300,
+        };
+        assert_eq!(subtract(screen, hole), vec![screen]);
+    }
+}

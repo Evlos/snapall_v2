@@ -16,6 +16,7 @@
 //! in, and every painted coordinate is scaled back on the way out.
 
 use crate::capture::CapturedScreen;
+use crate::pick::{element::ElementInfo, window::WindowInfo, PickResult, Picker};
 use crate::image::BgraImage;
 use crate::marks::{Mark, MarkKind};
 use crate::pipeline::publish_image;
@@ -83,6 +84,54 @@ impl CropRegion {
 /// Whether the two rectangles overlap.
 fn intersects(a: CropRegion, b: CropRegion) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+}
+
+/// The parts of the rectangle that are not covered by the hole.
+pub fn subtract(rect: CropRegion, hole: CropRegion) -> Vec<CropRegion> {
+    if !intersects(rect, hole) {
+        return vec![rect];
+    }
+
+    let mut parts = Vec::new();
+
+    // above the hole
+    if hole.top > rect.top {
+        parts.push(CropRegion {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: hole.top.min(rect.bottom),
+        });
+    }
+    // below the hole
+    if hole.bottom < rect.bottom {
+        parts.push(CropRegion {
+            left: rect.left,
+            top: hole.bottom.max(rect.top),
+            right: rect.right,
+            bottom: rect.bottom,
+        });
+    }
+    // left of the hole
+    if hole.left > rect.left {
+        parts.push(CropRegion {
+            left: rect.left,
+            top: hole.top.max(rect.top),
+            right: hole.left.min(rect.right),
+            bottom: hole.bottom.min(rect.bottom),
+        });
+    }
+    // right of the hole
+    if hole.right < rect.right {
+        parts.push(CropRegion {
+            left: hole.right.max(rect.left),
+            top: hole.top.max(rect.top),
+            right: rect.right,
+            bottom: hole.bottom.min(rect.bottom),
+        });
+    }
+
+    parts
 }
 
 /// Clamps the region into the bounds of the capture.
@@ -457,6 +506,47 @@ struct Snapshot {
     marks: Vec<Mark>,
 }
 
+/// What the picker found under the mouse.
+#[derive(Clone, Debug)]
+struct Suggestion {
+    /// The window under the mouse.
+    window: WindowInfo,
+    /// The element under the mouse, when there is one.
+    element: Option<ElementInfo>,
+}
+
+impl Suggestion {
+    /// The rectangle that is offered: the element when there is one, the
+    /// window otherwise.
+    fn target(&self) -> RECT {
+        match &self.element {
+            Some(element) => element.rect,
+            None => self.window.rect,
+        }
+    }
+
+    /// The text of the bubble that describes the suggestion.
+    fn label(&self) -> String {
+        match &self.element {
+            Some(element) => {
+                let name = if element.name.is_empty() {
+                    "未命名"
+                } else {
+                    element.name.as_str()
+                };
+                format!("元素：{}（{}）　·　单击选用", name, element.kind)
+            }
+            None => {
+                if self.window.title.is_empty() {
+                    "窗口：未命名窗口　·　单击选用".to_string()
+                } else {
+                    format!("窗口：{}　·　单击选用", self.window.title)
+                }
+            }
+        }
+    }
+}
+
 /// The cropper's state.
 pub struct Cropper {
     /// The captured screen, in device pixels.
@@ -501,6 +591,17 @@ pub struct Cropper {
     /// The cropper takes the focus, and the user gets it back when the
     /// cropper closes.
     previous_foreground: Option<isize>,
+    /// The background picker, which recognises the window and the element
+    /// under the mouse.
+    picker: Option<Picker>,
+    /// What is under the mouse right now.
+    suggestion: Option<Suggestion>,
+    /// The suggestion that was under the mouse when the mouse was pressed.
+    ///
+    /// The click adopts it, a drag is a manual selection.
+    pending_adopt: Option<Suggestion>,
+    /// The point the last pick was requested for.
+    last_pick_point: Option<(i32, i32)>,
 }
 
 /// Opens the cropper over the given capture.
@@ -554,6 +655,10 @@ pub fn open(
         ready: false,
         hint: None,
         previous_foreground: crate::win::process::foreground_window(),
+        picker: Some(Picker::start()),
+        suggestion: None,
+        pending_adopt: None,
+        last_pick_point: None,
     };
 
     if !covers_everything {
@@ -915,6 +1020,15 @@ impl Cropper {
             return;
         }
 
+        // A click on the suggestion adopts it; the snapshot is taken now,
+        // because the recognition may change while the mouse is down.
+        let screen = self.screen_point(point);
+        if let Some(suggestion) = self.suggestion.clone() {
+            if crate::pick::window::contains(suggestion.target(), screen) {
+                self.pending_adopt = Some(suggestion);
+            }
+        }
+
         match self.tool {
             Tool::Arrow | Tool::Rect => {
                 self.drag = DragState {
@@ -984,6 +1098,9 @@ impl Cropper {
 
         self.hover = self.hit_button(point);
 
+        // The recognition asks what is under the mouse.
+        self.request_pick(point);
+
         match self.drag.mode {
             DragMode::None => {}
             DragMode::NewSelection => {
@@ -1033,7 +1150,6 @@ impl Cropper {
                 if let Some(region) = self.region {
                     if region.is_empty() {
                         self.region = None;
-                        self.push_history();
                     } else {
                         self.push_history();
                     }
@@ -1043,6 +1159,19 @@ impl Cropper {
         }
 
         self.drag.mode = DragMode::None;
+
+        // A click on the suggestion adopts it; a drag is a manual selection
+        // and wins over the suggestion.
+        if let Some(suggestion) = self.pending_adopt.take() {
+            let screen = self.screen_point(self.device_point(window, position));
+            if self.region.is_none() && crate::pick::window::contains(suggestion.target(), screen)
+            {
+                self.region = Some(self.to_capture_rect(suggestion.target()));
+                self.push_history();
+                self.set_hint("已采纳识别到的区域。");
+                return;
+            }
+        }
 
         // A double click inside the selection saves it, like the original app.
         if click_count >= 2 {
@@ -1142,6 +1271,142 @@ impl Cropper {
         window.remove_window();
     }
 
+    /// Whether the recognition may run.
+    ///
+    /// As soon as there is a selection, the recognition pauses: it does not
+    /// ask, it does not accept results and it draws nothing.
+    fn recognition_enabled(&self) -> bool {
+        self.region.is_none()
+    }
+
+    /// The point in screen coordinates.
+    fn screen_point(&self, point: (i32, i32)) -> (i32, i32) {
+        (
+            point.0 + self.capture.origin_x,
+            point.1 + self.capture.origin_y,
+        )
+    }
+
+    /// The rectangle in capture-local coordinates.
+    fn to_capture_rect(&self, rect: RECT) -> CropRegion {
+        CropRegion {
+            left: rect.left - self.capture.origin_x,
+            top: rect.top - self.capture.origin_y,
+            right: rect.right - self.capture.origin_x,
+            bottom: rect.bottom - self.capture.origin_y,
+        }
+    }
+
+    /// Asks the picker what is under the mouse.
+    fn request_pick(&mut self, point: (i32, i32)) {
+        // The first line of defence: while there is a selection, nothing is
+        // asked at all.
+        if !self.recognition_enabled() {
+            return;
+        }
+
+        let screen = self.screen_point(point);
+        if self.last_pick_point == Some(screen) {
+            return;
+        }
+        self.last_pick_point = Some(screen);
+
+        // The element belongs to the window it was found in; when the mouse
+        // leaves it, the element is not offered any more.
+        if let Some(suggestion) = self.suggestion.as_mut() {
+            if let Some(element) = &suggestion.element {
+                if !crate::pick::window::contains(element.rect, screen) {
+                    suggestion.element = None;
+                }
+            }
+        }
+
+        if let Some(picker) = &self.picker {
+            picker.request(screen);
+        }
+    }
+
+    /// Takes the results of the picker.
+    fn collect_picks(&mut self) {
+        loop {
+            let result = match self.picker.as_ref() {
+                Some(picker) => picker.try_next(),
+                None => None,
+            };
+            let Some(result) = result else {
+                break;
+            };
+            // The second line of defence: a result that arrives while there
+            // is a selection is dropped.
+            if !self.recognition_enabled() {
+                continue;
+            }
+
+            match result {
+                PickResult::Window { info } => self.apply_window(info),
+                PickResult::Element { info } => self.apply_element(info),
+            }
+        }
+    }
+
+    /// A window was found.
+    fn apply_window(&mut self, info: WindowInfo) {
+        // The element belongs to the window it was found in, so it is dropped
+        // when the window changes.
+        let element = match &self.suggestion {
+            Some(suggestion) if suggestion.window.hwnd == info.hwnd => suggestion.element.clone(),
+            _ => None,
+        };
+        self.suggestion = Some(Suggestion {
+            window: info,
+            element,
+        });
+    }
+
+    /// An element was found.
+    fn apply_element(&mut self, info: ElementInfo) {
+        // The element has to belong to the window that is under the mouse.
+        let matches = self
+            .suggestion
+            .as_ref()
+            .is_some_and(|suggestion| suggestion.window.hwnd == info.hwnd);
+        if !matches {
+            return;
+        }
+
+        if let Some(suggestion) = self.suggestion.as_mut() {
+            suggestion.element = Some(info);
+        }
+    }
+
+    /// The rectangle of the bubble that describes the suggestion.
+    fn suggestion_bubble_rect(&self, target: CropRegion, text: &str) -> CropRegion {
+        let characters = text.chars().count() as f32;
+        let width = (characters * BUBBLE_CHAR_WIDTH + BUBBLE_PADDING) as i32;
+        let height = BUBBLE_HEIGHT as i32;
+
+        let left = (target.right - width).clamp(0, self.capture_size().0 - width);
+        let top = (target.top - height - 6).max(0);
+
+        CropRegion {
+            left,
+            top,
+            right: left + width,
+            bottom: top + height,
+        }
+    }
+
+    /// The suggestion that is drawn, if there is one.
+    ///
+    /// The third line of defence: while there is a selection, nothing is
+    /// drawn.
+    fn drawn_suggestion(&self) -> Option<&Suggestion> {
+        if !self.recognition_enabled() {
+            return None;
+        }
+        self.suggestion.as_ref()
+    }
+
     /// Shows a temporary hint at the bottom of the screen.
     ///
     /// The hint replaces the default one, so that the user sees why an action
@@ -1233,6 +1498,9 @@ impl Render for Cropper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
 
+        // The results of the recognition.
+        self.collect_picks();
+
         // Take the colour the picker returned, if it has returned already.
         if let Some(receiver) = &self.color_pick {
             if let Ok(picked) = receiver.try_recv() {
@@ -1290,6 +1558,28 @@ impl Render for Cropper {
         let bubble_text = self.bubble_text();
         let tooltip = self.tooltip_rect();
         let tooltip_text = self.hover.map(|button| button.label());
+
+        // The suggestion of the recognition: the element if there is one, the
+        // window otherwise.
+        let suggestion = self.drawn_suggestion().cloned();
+        let suggestion_target = suggestion
+            .as_ref()
+            .map(|suggestion| self.to_capture_rect(suggestion.target()));
+        let suggestion_window = suggestion
+            .as_ref()
+            .map(|suggestion| self.to_capture_rect(suggestion.window.rect));
+        let suggestion_label = suggestion.as_ref().map(|suggestion| suggestion.label());
+        let suggestion_bubble = match (suggestion_target, suggestion_label.as_deref()) {
+            (Some(target), Some(label)) => Some(self.suggestion_bubble_rect(target, label)),
+            _ => None,
+        };
+        // The element that was recognised is not dimmed, like the selection.
+        let bright = suggestion.as_ref().and_then(|suggestion| {
+            suggestion
+                .element
+                .as_ref()
+                .map(|element| self.to_capture_rect(element.rect))
+        });
 
         // The image and the overlay canvas have to cover the same area, so
         // both are positioned absolutely inside the root element.
@@ -1365,6 +1655,9 @@ impl Render for Cropper {
                             bubble,
                             can_undo,
                             can_redo,
+                            suggestion_target,
+                            suggestion_window,
+                            bright,
                         );
                     },
                 )
@@ -1395,6 +1688,38 @@ impl Render for Cropper {
                     .text_color(gpui::rgba(0xe1e1e8ff))
                     .text_size(px(BUBBLE_FONT))
                     .child(gpui::SharedString::from(bubble_text.unwrap_or_default())),
+            )
+            // The bubble that describes the suggestion of the recognition.
+            .child(
+                div()
+                    .absolute()
+                    .left(px(
+                        suggestion_bubble.map(|b| b.left as f32).unwrap_or(0.0) / scale,
+                    ))
+                    .top(px(
+                        suggestion_bubble.map(|b| b.top as f32).unwrap_or(0.0) / scale,
+                    ))
+                    .w(px(
+                        suggestion_bubble
+                            .map(|b| b.width() as f32)
+                            .unwrap_or(0.0)
+                            / scale,
+                    ))
+                    .h(px(
+                        suggestion_bubble
+                            .map(|b| b.height() as f32)
+                            .unwrap_or(0.0)
+                            / scale,
+                    ))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::rgba(0x14283ce6))
+                    .text_color(gpui::rgba(0xe1f4ffff))
+                    .text_size(px(12.0))
+                    .child(gpui::SharedString::from(
+                        suggestion_label.unwrap_or_default(),
+                    )),
             )
             // The tooltip of the toolbar button the mouse hovers over.
             .child(
@@ -1470,6 +1795,7 @@ fn window_handle(window: &Window) -> Option<isize> {
 /// Paints the cropper's scene: the veil, the selection, the annotations and
 /// the toolbar.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn paint_scene(
     window: &mut Window,
     region: Option<CropRegion>,
@@ -1482,6 +1808,9 @@ fn paint_scene(
     bubble: Option<CropRegion>,
     can_undo: bool,
     can_redo: bool,
+    suggestion_target: Option<CropRegion>,
+    suggestion_window: Option<CropRegion>,
+    bright: Option<CropRegion>,
 ) {
     let to = |device: f32| px(device / scale);
 
@@ -1532,20 +1861,37 @@ fn paint_scene(
     };
 
     for band in bands {
-        if band.is_empty() {
-            continue;
+        // The element that was recognised stays as bright as the selection.
+        let pieces = match bright {
+            Some(bright) => subtract(band, bright),
+            None => vec![band],
+        };
+
+        for piece in pieces {
+            if piece.is_empty() {
+                continue;
+            }
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds {
+                    origin: gpui::point(to(piece.left as f32), to(piece.top as f32)),
+                    size: gpui::size(to(piece.width() as f32), to(piece.height() as f32)),
+                },
+                corner_radii: Corners::all(px(0.0)),
+                background: veil.into(),
+                border_widths: Edges::all(px(0.0)),
+                border_color: gpui::rgba(0x00000000).into(),
+                border_style: gpui::BorderStyle::Solid,
+            });
         }
-        window.paint_quad(gpui::PaintQuad {
-            bounds: Bounds {
-                origin: gpui::point(to(band.left as f32), to(band.top as f32)),
-                size: gpui::size(to(band.width() as f32), to(band.height() as f32)),
-            },
-            corner_radii: Corners::all(px(0.0)),
-            background: veil.into(),
-            border_widths: Edges::all(px(0.0)),
-            border_color: gpui::rgba(0x00000000).into(),
-            border_style: gpui::BorderStyle::Solid,
-        });
+    }
+
+    // The suggestion of the recognition: the window is drawn as a dashed
+    // frame, the element (or the window) as a solid one.
+    if let Some(window_rect) = suggestion_window {
+        draw_dashed_frame(window, window_rect, gpui::rgba(0x0078aaff).into(), scale);
+    }
+    if let Some(target) = suggestion_target {
+        draw_frame(window, target, gpui::rgba(0x00beffff).into(), scale, 0);
     }
 
     // The annotations.
@@ -1693,6 +2039,57 @@ fn draw_frame(window: &mut Window, region: CropRegion, color: gpui::Hsla, scale:
             border_color: gpui::rgba(0x00000000).into(),
             border_style: gpui::BorderStyle::Solid,
         });
+    }
+}
+
+/// Draws a dashed outline around the rectangle.
+fn draw_dashed_frame(window: &mut Window, region: CropRegion, color: gpui::Hsla, scale: f32) {
+    let to = |device: f32| px(device / scale);
+
+    // The dashes are six pixels long, with four pixels of space.
+    const DASH: i32 = 6;
+    const GAP: i32 = 4;
+
+    let edges = [
+        // top
+        (region.left, region.top, region.right, region.top),
+        // bottom
+        (region.left, region.bottom - 1, region.right, region.bottom - 1),
+        // left
+        (region.left, region.top, region.left, region.bottom),
+        // right
+        (region.right - 1, region.top, region.right - 1, region.bottom),
+    ];
+
+    for (x1, y1, x2, y2) in edges {
+        let horizontal = x2 > x1;
+        let length = if horizontal { x2 - x1 } else { y2 - y1 };
+        let mut position = 0;
+        while position < length {
+            let end = (position + DASH).min(length);
+            let (from_x, from_y, to_x, to_y) = if horizontal {
+                (x1 + position, y1, x1 + end, y1)
+            } else {
+                (x1, y1 + position, x1, y1 + end)
+            };
+
+            window.paint_quad(gpui::PaintQuad {
+                bounds: Bounds {
+                    origin: gpui::point(to(from_x as f32), to(from_y as f32)),
+                    size: gpui::size(
+                        to((to_x - from_x) as f32 + 1.0),
+                        to((to_y - from_y) as f32 + 1.0),
+                    ),
+                },
+                corner_radii: Corners::all(px(0.0)),
+                background: color.into(),
+                border_widths: Edges::all(px(0.0)),
+                border_color: gpui::rgba(0x00000000).into(),
+                border_style: gpui::BorderStyle::Solid,
+            });
+
+            position += DASH + GAP;
+        }
     }
 }
 

@@ -2,6 +2,7 @@ mod app;
 mod capture;
 mod image;
 mod marks;
+mod pick;
 mod pipeline;
 mod save;
 #[cfg(test)]

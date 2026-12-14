@@ -31,7 +31,13 @@ import time
 import winreg
 
 AGENT_CLASS = "SnapAllV2AgentWindow"
-SETTINGS_CLASS = "SnapAllV2SettingsWindow"
+# The settings window is a real Win32 dialog, so its class is the standard
+# one of the system. The caption tells it apart from the other dialogs of
+# the process (the colour picker and the folder picker). The title of the
+# dialog is set at runtime, the ASCII one of the resource file is the
+# fallback.
+DIALOG_CLASS = "#32770"
+SETTINGS_CAPTIONS = ("设置", "SnapAll Settings")
 
 # The command id of "设置…" in the tray menu.
 MENU_SETTINGS = 1003
@@ -261,6 +267,28 @@ def wait_for_window(cls, seconds):
     return None
 
 
+def wait_for_settings(seconds, pid):
+    """Wait for the settings dialog of the app.
+
+    The dialog has the standard class of the system, so it is found by its
+    caption and by the process it belongs to: the colour picker and the
+    folder picker are dialogs of the same class.
+    """
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        for window in windows_of_class(DIALOG_CLASS):
+            if text_of(window) not in SETTINGS_CAPTIONS:
+                continue
+            if pid is not None:
+                owner = wt.DWORD()
+                user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+                if owner.value != pid:
+                    continue
+            return window
+        time.sleep(0.2)
+    return None
+
+
 def run_e2e(args):
     exe = os.path.abspath(args.exe)
     if not os.path.exists(exe):
@@ -296,7 +324,7 @@ def run_e2e(args):
 
         # The settings window opens from the tray menu.
         user32.PostMessageW(agent, WM_COMMAND, MENU_SETTINGS, 0)
-        settings = wait_for_window(SETTINGS_CLASS, 15)
+        settings = wait_for_settings(15, process.pid)
         if settings is None:
             log("FAIL the-settings-window-opens")
             return 1
@@ -385,7 +413,7 @@ def run_e2e(args):
                 write_setting(name, value)
 
         user32.PostMessageW(agent, WM_COMMAND, MENU_SETTINGS, 0)
-        settings = wait_for_window(SETTINGS_CLASS, 15)
+        settings = wait_for_settings(15, process.pid)
         if settings is None:
             log("FAIL the-settings-window-opens-again")
             ok = False

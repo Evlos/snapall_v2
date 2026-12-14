@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod class;
 pub mod clipboard;
+pub mod console;
 pub mod effects;
 pub mod elevation;
 pub mod instance;

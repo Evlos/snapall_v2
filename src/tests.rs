@@ -469,22 +469,26 @@ mod cropper_geometry {
 /// The hotkey recording of the settings dialog.
 ///
 /// The keys of a child control never reach the dialog window itself, so the
-/// recording has to happen in the message loop of the dialog, before the
-/// message is dispatched. This test checks that a key press for a focused
-/// child control really shows up there.
+/// recording happens in a subclass procedure that is installed on the
+/// button. This test checks that a key press for a focused child control
+/// really shows up in such a subclass.
 mod hotkey_recording {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostThreadMessageW,
+        CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW,
         TranslateMessage, WM_KEYDOWN, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
     };
 
     /// The virtual key code of F9.
     const VK_F9: u32 = 0x78;
+
+    /// The key that the subclass procedure saw.
+    static SEEN: AtomicU32 = AtomicU32::new(0);
 
     unsafe extern "system" fn window_proc(
         window: HWND,
@@ -495,8 +499,26 @@ mod hotkey_recording {
         unsafe { DefWindowProcW(window, message, wparam, lparam) }
     }
 
+    /// The subclass procedure of the button.
+    unsafe extern "system" fn subclass_proc(
+        button: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _reference: usize,
+    ) -> LRESULT {
+        if message == WM_KEYDOWN {
+            SEEN.store((wparam.0 & 0xFF) as u32, Ordering::SeqCst);
+            return LRESULT(0);
+        }
+        unsafe { DefSubclassProc(button, message, wparam, lparam) }
+    }
+
     #[test]
-    fn a_key_press_shows_up_in_the_message_loop_before_the_control_gets_it() {
+    fn a_key_press_shows_up_in_the_subclass_of_the_focused_control() {
+        SEEN.store(0, Ordering::SeqCst);
+
         let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.expect("no module handle");
         let instance = HINSTANCE(module.0);
 
@@ -551,13 +573,20 @@ mod hotkey_recording {
         .expect("the button could not be created");
         let _ = unsafe { SetFocus(Some(button)) };
 
-        // The system posts the key press to the queue of the thread that owns
-        // the focused window: the virtual key code is the message's wParam,
-        // the parameters hold the repeat count (1), the scan code and the key
-        // state flags.
+        // The subclass is what the settings dialog uses to see the keys of
+        // the hotkey buttons.
+        let subclassed = unsafe { SetWindowSubclass(button, Some(subclass_proc), 1, 0) };
+        assert!(
+            subclassed.as_bool(),
+            "the subclass could not be installed on the button"
+        );
+
+        // The system posts the key press to the window that has the focus:
+        // the virtual key code is the message's wParam, the parameters hold
+        // the repeat count (1), the scan code and the key state flags.
         let posted = unsafe {
-            PostThreadMessageW(
-                GetCurrentThreadId(),
+            PostMessageW(
+                Some(button),
                 WM_KEYDOWN,
                 WPARAM(VK_F9 as usize),
                 LPARAM(1),
@@ -567,25 +596,27 @@ mod hotkey_recording {
 
         // The message loop of the settings dialog.
         let mut message = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        let mut recorded = None;
-        loop {
+        for _ in 0..100 {
             let result = unsafe { GetMessageW(&mut message, None, 0, 0) };
             if result.0 <= 0 {
                 break;
             }
-            if message.message == WM_KEYDOWN {
-                // The virtual key code is the wParam, not the parameters.
-                recorded = Some((message.wParam.0 & 0xFF) as u32);
+            if SEEN.load(Ordering::SeqCst) != 0 {
                 break;
             }
             let _ = unsafe { TranslateMessage(&message) };
             unsafe { DispatchMessageW(&message) };
         }
 
+        // SAFETY: the button is alive.
+        unsafe {
+            let _ = RemoveWindowSubclass(button, Some(subclass_proc), 1);
+        }
+
         assert_eq!(
-            recorded,
-            Some(VK_F9),
-            "the key press must be seen by the message loop of the dialog"
+            SEEN.load(Ordering::SeqCst),
+            VK_F9,
+            "the key press must be seen by the subclass of the button"
         );
     }
 }

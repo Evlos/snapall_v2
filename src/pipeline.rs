@@ -88,7 +88,9 @@ pub fn publish_image(
         }
     }
 
-    play_shutter_sound();
+    if settings.play_sound {
+        play_shutter_sound();
+    }
     if let Err(error) = show_save_thumbnail(image, screen_rect) {
         eprintln!("[snapall] warning: the thumbnail could not be shown: {error}");
     }

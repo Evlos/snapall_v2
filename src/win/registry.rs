@@ -52,6 +52,8 @@ pub struct Settings {
     pub auto_copy_on_save: bool,
     /// Whether the capture of a window leaves out its title bar and frame.
     pub exclude_frame: bool,
+    /// Whether a sound is played after a screenshot.
+    pub play_sound: bool,
 }
 
 impl Default for Settings {
@@ -68,6 +70,9 @@ impl Default for Settings {
             elevate: true,
             auto_copy_on_save: true,
             exclude_frame: true,
+            // The sound is off by default: a screenshot should be silent
+            // unless the user asks for it.
+            play_sound: false,
         }
     }
 }
@@ -114,6 +119,9 @@ impl Settings {
         if let Some(value) = read_dword("ExcludeFrame") {
             settings.exclude_frame = value != 0;
         }
+        if let Some(value) = read_dword("PlaySound") {
+            settings.play_sound = value != 0;
+        }
         if let Some(value) = read_string("SaveRoot") {
             if !value.is_empty() {
                 settings.save_root = value;
@@ -141,6 +149,7 @@ impl Settings {
         write_dword("Elevate", u32::from(self.elevate))?;
         write_dword("AutoCopyOnSave", u32::from(self.auto_copy_on_save))?;
         write_dword("ExcludeFrame", u32::from(self.exclude_frame))?;
+        write_dword("PlaySound", u32::from(self.play_sound))?;
         write_string("SaveRoot", &self.save_root)?;
         Ok(())
     }

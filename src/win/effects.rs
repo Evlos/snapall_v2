@@ -40,10 +40,17 @@ const TOAST_FADE_STEP_MS: u32 = 30;
 /// Timer id used for the fade-out.
 const TIMER_FADE: usize = 1;
 
+/// The sound that is played after a screenshot.
+///
+/// A short click, converted to 16 bit PCM so that every Windows can play
+/// it, and embedded in the executable: the app does not need an audio file
+/// next to it.
+const SHUTTER_SOUND: &[u8] = include_bytes!("../../resources/sound/click.wav");
+
 /// Plays the shutter sound.
 ///
-/// The sound is a short click that is synthesized here and handed to
-/// `PlaySoundW` as a memory WAV, so that no audio file has to be shipped.
+/// The sound is handed to `PlaySoundW` as a memory WAV, so that no audio
+/// file has to be shipped.
 pub fn play_shutter_sound() {
     // Play on a background thread, so that the caller is not blocked.
     std::thread::spawn(|| {
@@ -60,85 +67,9 @@ pub fn play_shutter_sound() {
     });
 }
 
-/// Builds the WAV data of the shutter sound.
-///
-/// The sound is two mechanical clicks: a short noise burst, a body around
-/// 220 Hz and a tick at 3200 Hz. The first click is at 0 ms, the second one
-/// 55 ms later and a bit louder, the whole sound is 120 ms long.
-pub fn shutter_wav() -> Vec<u8> {
-    const RATE: u32 = 44_100;
-    /// The length of the whole sound, in milliseconds.
-    const TOTAL_MS: u32 = 120;
-    /// The decay of the noise, in milliseconds.
-    const NOISE_TAU_MS: f32 = 3.5;
-    /// The decay of the body, in milliseconds.
-    const BODY_TAU_MS: f32 = 10.0;
-    /// The decay of the tick, in milliseconds.
-    const TICK_TAU_MS: f32 = 2.0;
-    /// The frequency of the body, in hertz.
-    const BODY_HZ: f32 = 220.0;
-    /// The frequency of the tick, in hertz.
-    const TICK_HZ: f32 = 3200.0;
-    /// The peak of the sound, as a fraction of the full scale.
-    const PEAK: f32 = 0.92;
-
-    // Two clicks: the offset in milliseconds and their gain.
-    let clicks = [(0u32, 1.0f32), (55, 1.18)];
-    let samples = (RATE * TOTAL_MS / 1000) as usize;
-
-    let mut data = vec![0f32; samples];
-    for (offset_ms, gain) in clicks {
-        let start = (RATE * offset_ms / 1000) as usize;
-        // The clicks are a few milliseconds long, the decay does the rest.
-        let length = (RATE * 40 / 1000) as usize;
-
-        let mut seed: u32 = 0x1234_5678;
-        for index in 0..length {
-            let Some(sample) = data.get_mut(start + index) else {
-                break;
-            };
-            let time_ms = index as f32 * 1000.0 / RATE as f32;
-
-            // A cheap deterministic noise generator, so that the click has
-            // some texture without needing a random source.
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let noise = ((seed >> 16) as f32 / 32_768.0) - 1.0;
-
-            let noise = noise * (-time_ms / NOISE_TAU_MS).exp();
-            let body = (2.0 * std::f32::consts::PI * BODY_HZ * time_ms / 1000.0).sin()
-                * (-time_ms / BODY_TAU_MS).exp();
-            let tick = (2.0 * std::f32::consts::PI * TICK_HZ * time_ms / 1000.0).sin()
-                * (-time_ms / TICK_TAU_MS).exp();
-
-            *sample += (noise * 0.55 + body * 0.30 + tick * 0.15) * gain;
-        }
-    }
-
-    // The peak is normalised, so that the sound always has the same volume.
-    let peak = data
-        .iter()
-        .fold(0.0f32, |peak, sample| peak.max(sample.abs()));
-    let scale = if peak > 0.0 { PEAK / peak } else { 0.0 };
-
-    let bytes = data.len() * 2;
-    let mut wav = Vec::with_capacity(44 + bytes);
-    wav.extend_from_slice(b"RIFF");
-    wav.extend_from_slice(&((36 + bytes) as u32).to_le_bytes());
-    wav.extend_from_slice(b"WAVEfmt ");
-    wav.extend_from_slice(&16u32.to_le_bytes()); // fmt chunk size
-    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-    wav.extend_from_slice(&1u16.to_le_bytes()); // mono
-    wav.extend_from_slice(&RATE.to_le_bytes());
-    wav.extend_from_slice(&(RATE * 2).to_le_bytes()); // byte rate
-    wav.extend_from_slice(&2u16.to_le_bytes()); // block align
-    wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
-    wav.extend_from_slice(b"data");
-    wav.extend_from_slice(&(bytes as u32).to_le_bytes());
-    for sample in data {
-        let value = (sample * scale * i16::MAX as f32) as i16;
-        wav.extend_from_slice(&value.to_le_bytes());
-    }
-    wav
+/// The WAV data of the shutter sound.
+pub fn shutter_wav() -> &'static [u8] {
+    SHUTTER_SOUND
 }
 
 /// Whether a thumbnail is on the screen right now.

@@ -56,6 +56,7 @@ const ID_AUTO_COPY: usize = 108;
 const ID_DEFAULTS: usize = 109;
 const ID_EXCLUDE_FRAME: usize = 111;
 const ID_MARK_SWATCH: usize = 110;
+const ID_PLAY_SOUND: usize = 112;
 
 /// The state of the settings window.
 struct DialogState {
@@ -141,7 +142,7 @@ unsafe fn run_inner(sender: async_channel::Sender<Option<Settings>>) -> Result<(
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         460,
-        430,
+        458,
         None,
         None,
         Some(instance),
@@ -401,6 +402,18 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         260,
         22,
     )?;
+    create(
+        instance,
+        owner,
+        "BUTTON",
+        "截图后播放声音",
+        BS_AUTOCHECKBOX,
+        ID_PLAY_SOUND,
+        16,
+        318,
+        260,
+        22,
+    )?;
 
     // Buttons.
     create(
@@ -411,7 +424,7 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         BS_PUSHBUTTON,
         ID_DEFAULTS,
         30,
-        336,
+        364,
         90,
         30,
     )?;
@@ -423,7 +436,7 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         BS_PUSHBUTTON,
         1,
         250,
-        306,
+        334,
         90,
         30,
     )?;
@@ -435,7 +448,7 @@ unsafe fn create_controls(owner: HWND) -> Result<()> {
         BS_PUSHBUTTON,
         2,
         350,
-        336,
+        364,
         90,
         30,
     )?;
@@ -476,6 +489,7 @@ unsafe fn fill_controls(owner: HWND) {
             get_child(owner, ID_EXCLUDE_FRAME),
             state.settings.exclude_frame,
         );
+        set_check(get_child(owner, ID_PLAY_SOUND), state.settings.play_sound);
 
         // The colour button shows the name of the current colour, so that a
         // light colour is still readable on a light background.
@@ -762,6 +776,7 @@ unsafe fn apply(window: HWND) {
     settings.elevate = unsafe { check_of(get_child(window, ID_ELEVATE)) };
     settings.auto_copy_on_save = unsafe { check_of(get_child(window, ID_AUTO_COPY)) };
     settings.exclude_frame = unsafe { check_of(get_child(window, ID_EXCLUDE_FRAME)) };
+    settings.play_sound = unsafe { check_of(get_child(window, ID_PLAY_SOUND)) };
 
     settings.region_mods = state.region_hotkey.0;
     settings.region_vk = state.region_hotkey.1;
@@ -811,6 +826,11 @@ unsafe fn restore_defaults(window: HWND) {
     state.settings.save_root = defaults.save_root;
     state.settings.jpeg_quality = defaults.jpeg_quality;
     state.settings.mark_color = defaults.mark_color;
+    state.settings.use_process_folder = defaults.use_process_folder;
+    state.settings.elevate = defaults.elevate;
+    state.settings.auto_copy_on_save = defaults.auto_copy_on_save;
+    state.settings.exclude_frame = defaults.exclude_frame;
+    state.settings.play_sound = defaults.play_sound;
     state.region_hotkey = (defaults.region_mods, defaults.region_vk);
     state.active_hotkey = (defaults.active_mods, defaults.active_vk);
 

@@ -52,6 +52,8 @@ ID_ELEVATE = 107
 ID_AUTO_COPY = 108
 ID_DEFAULTS = 109
 ID_MARK_SWATCH = 110
+ID_EXCLUDE_FRAME = 111
+ID_PLAY_SOUND = 112
 
 REG_KEY = r"Software\SnapAll"
 
@@ -310,6 +312,8 @@ def run_e2e(args):
             ID_PROCESS_FOLDER,
             ID_ELEVATE,
             ID_AUTO_COPY,
+            ID_EXCLUDE_FRAME,
+            ID_PLAY_SOUND,
             ID_DEFAULTS,
             ID_OK,
             ID_CANCEL,

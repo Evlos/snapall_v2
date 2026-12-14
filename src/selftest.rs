@@ -393,8 +393,8 @@ fn effects() -> i32 {
         wav.len() > 44 && &wav[0..4] == b"RIFF" && &wav[8..12] == b"WAVE",
     );
     report.check_value(
-        "the-sound-is-44100-hz",
-        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]) == 44_100,
+        "the-sound-is-48000-hz",
+        u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]) == 48_000,
         u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
     );
     report.check_value(
@@ -411,13 +411,13 @@ fn effects() -> i32 {
         .chunks_exact(2)
         .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
         .collect();
-    let duration = samples.len() as u64 * 1000 / 44_100;
-    report.check_value("the-sound-is-120-ms", duration == 120, duration);
+    let duration = samples.len() as u64 * 1000 / 48_000;
+    report.check_value("the-sound-is-232-ms", duration == 232, duration);
 
     let peak = samples
         .iter()
         .fold(0i16, |peak, sample| peak.max(sample.abs()));
-    report.check_value("the-sound-is-loud-enough", peak >= 30_000, peak);
+    report.check_value("the-sound-is-loud-enough", peak >= 20_000, peak);
 
     // The sound really plays.
     let played = unsafe {

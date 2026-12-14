@@ -599,7 +599,7 @@ mod save_effects {
     use crate::win::effects::{shutter_wav, toast_size};
 
     /// The sample rate of the shutter sound.
-    const RATE: u32 = 44_100;
+    const RATE: u32 = 48_000;
 
     /// The samples of the WAV file, without the header.
     fn samples(wav: &[u8]) -> Vec<i16> {
@@ -617,7 +617,7 @@ mod save_effects {
     fn the_shutter_sound_has_the_expected_wav_header() {
         let wav = shutter_wav();
 
-        // 44100 Hz, 16 bit, mono.
+        // 48000 Hz, 16 bit, mono.
         assert_eq!(u16::from_le_bytes([wav[20], wav[21]]), 1, "PCM");
         assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1, "mono");
         assert_eq!(
@@ -638,18 +638,20 @@ mod save_effects {
     }
 
     #[test]
-    fn the_shutter_sound_is_120_milliseconds_long() {
+    fn the_shutter_sound_is_a_quarter_of_a_second_long() {
         let wav = shutter_wav();
-        let samples = samples(&wav);
+        let samples = samples(wav);
 
-        assert_eq!(samples.len() as u32, RATE * 120 / 1000);
+        // 11150 samples at 48 kHz.
+        assert_eq!(samples.len() as u32, 11_150);
+        assert_eq!(samples.len() as u32 * 1000 / RATE, 232);
         assert_eq!(wav.len(), 44 + samples.len() * 2);
     }
 
     #[test]
-    fn the_shutter_sound_has_two_clicks() {
+    fn the_shutter_sound_starts_with_a_click() {
         let wav = shutter_wav();
-        let samples = samples(&wav);
+        let samples = samples(wav);
 
         let peak = |from_ms: u32, to_ms: u32| -> i16 {
             let from = (RATE * from_ms / 1000) as usize;
@@ -659,32 +661,27 @@ mod save_effects {
                 .fold(0i16, |peak, sample| peak.max(sample.abs()))
         };
 
-        // The first click is at 0 ms, the second one at 55 ms.
-        let first = peak(0, 10);
-        let gap = peak(20, 45);
-        let second = peak(55, 65);
+        // The sound starts with the click and fades out.
+        let click = peak(0, 10);
+        let tail = peak(200, 232);
 
-        assert!(first > 0, "the first click is missing");
-        assert!(second > 0, "the second click is missing");
+        assert!(click > 0, "the click is missing");
         assert!(
-            gap * 4 < first,
-            "the gap between the two clicks must be quiet, gap={gap} first={first}"
+            tail < click,
+            "the sound has to fade out, click={click} tail={tail}"
         );
     }
 
     #[test]
-    fn the_shutter_sound_is_normalised() {
+    fn the_shutter_sound_is_loud_enough() {
         let wav = shutter_wav();
-        let samples = samples(&wav);
+        let samples = samples(wav);
 
         let peak = samples
             .iter()
             .fold(0i16, |peak, sample| peak.max(sample.abs()));
-        // The peak is normalised to 92 % of the full scale.
-        assert!(
-            (peak as i32 - 30_146).abs() <= 2,
-            "the peak must be normalised, peak={peak}"
-        );
+        // The sound is not normalised, but it must still be audible.
+        assert!(peak >= 20_000, "the sound is too quiet, peak={peak}");
     }
 
     #[test]
@@ -1503,6 +1500,8 @@ mod settings {
         assert!(settings.use_process_folder);
         assert!(settings.elevate);
         assert!(settings.auto_copy_on_save);
+        // The sound is off by default.
+        assert!(!settings.play_sound);
     }
 }
 

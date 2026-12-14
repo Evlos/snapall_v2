@@ -57,7 +57,11 @@ pub fn is_own_process(hwnd: HWND) -> bool {
 }
 
 /// Whether the window is hidden by the desktop window manager.
-fn is_cloaked(hwnd: HWND) -> bool {
+///
+/// A window that is cloaked is not on the screen: it is a suspended UWP
+/// application or a window that the shell has hidden. It must not be
+/// suggested.
+pub fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked: u32 = 0;
     // SAFETY: the buffer is a valid out-parameter of the right size.
     let result = unsafe {

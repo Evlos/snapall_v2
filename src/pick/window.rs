@@ -146,6 +146,13 @@ fn may_be_suggested(window: HWND) -> bool {
         return false;
     }
 
+    // A window that the desktop window manager has cloaked is not on the
+    // screen: a suspended UWP application for example. It must not be
+    // suggested.
+    if crate::win::window::is_cloaked(window) {
+        return false;
+    }
+
     !is_shell_surface(window)
 }
 

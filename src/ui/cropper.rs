@@ -642,20 +642,26 @@ impl History {
 
 /// What the picker found under the mouse.
 #[derive(Clone, Debug)]
-struct Suggestion {
-    /// The window under the mouse.
-    window: WindowInfo,
+pub(crate) struct Suggestion {
+    /// The window under the mouse, when there is one.
+    ///
+    /// There is no window under the mouse when the mouse is over the desktop
+    /// or over the task bar: they are never a suggestion.
+    pub(crate) window: Option<WindowInfo>,
     /// The element under the mouse, when there is one.
-    element: Option<ElementInfo>,
+    pub(crate) element: Option<ElementInfo>,
+    /// The point the window was looked for.
+    pub(crate) point: (i32, i32),
 }
 
 impl Suggestion {
     /// The rectangle that is offered: the element when there is one, the
     /// window otherwise.
-    fn target(&self) -> RECT {
-        match &self.element {
-            Some(element) => element.rect,
-            None => self.window.rect,
+    fn target(&self) -> Option<RECT> {
+        match (&self.element, &self.window) {
+            (Some(element), _) => Some(element.rect),
+            (None, Some(window)) => Some(window.rect),
+            (None, None) => None,
         }
     }
 
@@ -663,22 +669,117 @@ impl Suggestion {
     fn label(&self) -> String {
         match &self.element {
             Some(element) => {
-                let name = if element.name.is_empty() {
-                    "未命名"
-                } else {
+                // The content area of an ordinary application has no name of
+                // its own: the title of the window is the better name.
+                let name = if !element.name.is_empty() {
                     element.name.as_str()
+                } else {
+                    match &self.window {
+                        Some(window) if !window.title.is_empty() => window.title.as_str(),
+                        _ => "未命名",
+                    }
                 };
                 format!("元素：{}（{}）　·　单击选用", name, element.kind)
             }
-            None => {
-                if self.window.title.is_empty() {
-                    "窗口：未命名窗口　·　单击选用".to_string()
-                } else {
-                    format!("窗口：{}　·　单击选用", self.window.title)
+            None => match &self.window {
+                Some(window) => {
+                    if window.title.is_empty() {
+                        "窗口：未命名窗口　·　单击选用".to_string()
+                    } else {
+                        format!("窗口：{}　·　单击选用", window.title)
+                    }
                 }
-            }
+                None => String::new(),
+            },
         }
     }
+}
+
+/// Whether a new window result makes the element that is shown obsolete.
+///
+/// The rules are the ones of the original app:
+///
+/// ① the window appeared, disappeared or is another one: the element
+///    belongs to the window that was there before, so it is dropped;
+/// ② the mouse moved, but is still **inside** the element: the element is
+///    still the one under the mouse, so it is kept. This is what keeps the
+///    box from flickering between the element and the window that is around
+///    it;
+/// ③ the mouse moved out of the element: it is dropped.
+pub(crate) fn window_result_invalidates_element(
+    current: &Suggestion,
+    next: &Suggestion,
+) -> bool {
+    // ① The window appeared or disappeared.
+    if current.window.is_some() != next.window.is_some() {
+        return true;
+    }
+    // ① Another window is under the mouse.
+    if let (Some(current_window), Some(next_window)) = (&current.window, &next.window) {
+        if current_window.hwnd != next_window.hwnd {
+            return true;
+        }
+    }
+    if current.point != next.point {
+        // ② The mouse is still on the element.
+        if let Some(element) = &current.element {
+            if crate::pick::window::contains(element.rect, next.point) {
+                return false;
+            }
+        }
+        // ③ The mouse has left the element.
+        return true;
+    }
+    false
+}
+
+/// Whether an element result may be shown.
+///
+/// The recognition is asynchronous: the element was found for a point, and
+/// the mouse may have moved on since then. The element is also only good for
+/// the window that is under the mouse now: it was found in the window that
+/// was there when the question was asked.
+///
+/// `cursor` is the point the mouse is at now.
+pub(crate) fn merge_element(
+    current: &mut Suggestion,
+    element: ElementInfo,
+    point: (i32, i32),
+    cursor: (i32, i32),
+) -> bool {
+    // The mouse has moved on: the element is out of date.
+    if point != cursor {
+        return false;
+    }
+    // The element has to belong to the window that is under the mouse.
+    match &current.window {
+        Some(window) if window.hwnd == element.hwnd => {
+            current.element = Some(element);
+            true
+        }
+        _ => {
+            current.element = None;
+            false
+        }
+    }
+}
+
+/// The rectangle that a click on the suggestion adopts.
+///
+/// The element wins over the window: it is the more specific one. The click
+/// has to be inside the target, otherwise the mouse has moved away from the
+/// suggestion and the click belongs to the desktop.
+pub(crate) fn resolve_target(suggestion: &Suggestion, click: (i32, i32)) -> Option<RECT> {
+    if let Some(element) = &suggestion.element {
+        if crate::pick::window::contains(element.rect, click) {
+            return Some(element.rect);
+        }
+    }
+    let window = suggestion.window.as_ref()?;
+    if crate::pick::window::contains(window.rect, click) {
+        return Some(window.rect);
+    }
+    None
 }
 
 /// The cropper's state.
@@ -734,6 +835,12 @@ pub struct Cropper {
     pending_adopt: Option<Suggestion>,
     /// The point the last pick was requested for.
     last_pick_point: Option<(i32, i32)>,
+    /// The point the mouse is at, in screen pixels.
+    ///
+    /// It is kept even while the recognition is paused, so that the
+    /// recognition can start again at the place the mouse is at when the
+    /// selection is cancelled.
+    cursor_point: Option<(i32, i32)>,
 }
 
 /// The handle of the cropper window, so that it can be closed from another
@@ -853,6 +960,7 @@ fn open_inner(
         suggestion: None,
         pending_adopt: None,
         last_pick_point: None,
+        cursor_point: None,
     };
 
     if !covers_everything {
@@ -879,7 +987,34 @@ fn open_inner(
             let focus = cx.focus_handle();
             let mut cropper = cropper;
             cropper.focus = focus;
-            cx.new(|_| cropper)
+
+            // The results of the recognition arrive on a background thread.
+            // The task hands them over to the cropper and asks for a redraw:
+            // the element is found a good deal later than the window, and
+            // without the redraw the box would only show up when the mouse
+            // happens to move again.
+            let results = cropper
+                .picker
+                .as_mut()
+                .and_then(|picker| picker.take_results());
+
+            cx.new(|cx| {
+                if let Some(results) = results {
+                    cx.spawn(async move |weak, cx: &mut gpui::AsyncApp| {
+                        while let Ok(result) = results.recv().await {
+                            cx.update(|app| {
+                                weak.update(app, |cropper: &mut Cropper, cx| {
+                                    cropper.apply_result(result);
+                                    cx.notify();
+                                })
+                                .ok();
+                            });
+                        }
+                    })
+                    .detach();
+                }
+                cropper
+            })
         },
     )
     .detach_and_log_err(cx);
@@ -945,18 +1080,34 @@ impl Cropper {
 
     /// Steps one step back in the history.
     fn undo(&mut self) {
+        let had_selection = self.region.is_some();
         if let Some(snapshot) = self.history.undo() {
             self.region = snapshot.region;
             self.marks = snapshot.marks.clone();
+            self.after_selection_changed(had_selection);
         }
     }
 
     /// Steps one step forward in the history.
     fn redo(&mut self) {
+        let had_selection = self.region.is_some();
         if let Some(snapshot) = self.history.redo() {
             self.region = snapshot.region;
             self.marks = snapshot.marks.clone();
+            self.after_selection_changed(had_selection);
         }
+    }
+
+    /// Reacts to a change of the selection.
+    ///
+    /// The recognition is paused while there is a selection. When the
+    /// selection appears or disappears, the recognition starts again at the
+    /// place the mouse is at.
+    fn after_selection_changed(&mut self, had_selection: bool) {
+        if had_selection == self.region.is_some() {
+            return;
+        }
+        self.resume_recognition();
     }
 
     /// The selection, or the whole capture when nothing is selected yet.
@@ -1165,7 +1316,7 @@ impl Cropper {
         // because the recognition may change while the mouse is down.
         let screen = self.screen_point(point);
         if let Some(suggestion) = self.suggestion.clone() {
-            if crate::pick::window::contains(suggestion.target(), screen) {
+            if resolve_target(&suggestion, screen).is_some() {
                 self.pending_adopt = Some(suggestion);
             }
         }
@@ -1291,6 +1442,10 @@ impl Cropper {
                 if let Some(region) = self.region {
                     if region.is_empty() {
                         self.region = None;
+                        // The click did not create a selection: the
+                        // recognition, which was paused while the mouse was
+                        // down, starts again.
+                        self.after_selection_changed(true);
                     } else {
                         self.push_history();
                     }
@@ -1305,12 +1460,21 @@ impl Cropper {
         // and wins over the suggestion.
         if let Some(suggestion) = self.pending_adopt.take() {
             let screen = self.screen_point(self.device_point(window, position));
-            if self.region.is_none() && crate::pick::window::contains(suggestion.target(), screen)
-            {
-                self.region = Some(self.to_capture_rect(suggestion.target()));
-                self.push_history();
-                self.set_hint("已采纳识别到的区域。");
-                return;
+            // The element wins over the window, and the click has to be
+            // inside the target.
+            if let Some(target) = resolve_target(&suggestion, screen) {
+                if self.region.is_none() {
+                    // The window may reach over the edge of the capture: the
+                    // adopted region is clamped into it.
+                    let (width, height) = self.capture_size();
+                    let region = clamp_region(self.to_capture_rect(target), width, height);
+                    if !region.is_empty() {
+                        self.region = Some(region);
+                        self.push_history();
+                        self.set_hint("已采纳识别到的区域。");
+                        return;
+                    }
+                }
             }
         }
 
@@ -1440,94 +1604,98 @@ impl Cropper {
 
     /// Asks the picker what is under the mouse.
     fn request_pick(&mut self, point: (i32, i32)) {
+        let screen = self.screen_point(point);
+        // The place of the mouse is kept even while the recognition is
+        // paused: when the selection is cancelled, the recognition starts
+        // again where the mouse is.
+        self.cursor_point = Some(screen);
+        self.ask_picker(screen);
+    }
+
+    /// Asks the picker about a point.
+    fn ask_picker(&mut self, screen: (i32, i32)) {
         // The first line of defence: while there is a selection, nothing is
         // asked at all.
         if !self.recognition_enabled() {
             return;
         }
-
-        let screen = self.screen_point(point);
         if self.last_pick_point == Some(screen) {
             return;
         }
         self.last_pick_point = Some(screen);
-
-        // The element belongs to the window it was found in; when the mouse
-        // leaves it, the element is not offered any more.
-        if let Some(suggestion) = self.suggestion.as_mut() {
-            if let Some(element) = &suggestion.element {
-                if !crate::pick::window::contains(element.rect, screen) {
-                    suggestion.element = None;
-                }
-            }
-        }
 
         if let Some(picker) = &self.picker {
             picker.request(screen);
         }
     }
 
-    /// Takes the results of the picker.
-    fn collect_picks(&mut self) {
-        loop {
-            let result = match self.picker.as_ref() {
-                Some(picker) => picker.try_next(),
-                None => None,
-            };
-            let Some(result) = result else {
-                break;
-            };
-            // The second line of defence: a result that arrives while there
-            // is a selection is dropped.
-            if !self.recognition_enabled() {
-                continue;
-            }
-
-            match result {
-                PickResult::Window { info } => self.apply_window(info),
-                PickResult::Element { info } => self.apply_element(info),
-            }
+    /// Starts the recognition again at the place the mouse is at.
+    ///
+    /// The suggestion that is on the screen belongs to the selection that was
+    /// just cancelled, so it is dropped.
+    fn resume_recognition(&mut self) {
+        self.suggestion = None;
+        self.last_pick_point = None;
+        if let Some(point) = self.cursor_point {
+            self.ask_picker(point);
         }
     }
 
-    /// A window was found.
-    fn apply_window(&mut self, info: WindowInfo) {
-        // The element belongs to the window it was found in, so it is dropped
-        // when the window changes.
-        let element = match &self.suggestion {
-            Some(suggestion) if suggestion.window.hwnd == info.hwnd => suggestion.element.clone(),
-            _ => None,
-        };
-        self.suggestion = Some(Suggestion {
-            window: info,
-            element,
-        });
-    }
-
-    /// An element was found.
-    fn apply_element(&mut self, info: ElementInfo) {
-        // The element has to belong to the window that is under the mouse.
-        let matches = self
-            .suggestion
-            .as_ref()
-            .is_some_and(|suggestion| suggestion.window.hwnd == info.hwnd);
-        if !matches {
+    /// Takes a result of the picker and puts it on the screen.
+    fn apply_result(&mut self, result: PickResult) {
+        // The second line of defence: a result that arrives while there is a
+        // selection is dropped.
+        if !self.recognition_enabled() {
             return;
         }
 
-        if let Some(suggestion) = self.suggestion.as_mut() {
-            suggestion.element = Some(info);
+        match result {
+            PickResult::Window { info, point } => {
+                let next = Suggestion {
+                    window: info,
+                    element: None,
+                    point,
+                };
+                // The element that is on the screen survives when the mouse
+                // only moved inside it.
+                let element = match &self.suggestion {
+                    Some(current) if !window_result_invalidates_element(current, &next) => {
+                        current.element.clone()
+                    }
+                    _ => None,
+                };
+                self.suggestion = Some(Suggestion {
+                    element,
+                    ..next
+                });
+            }
+            PickResult::Element { info, point } => {
+                let Some(current) = &mut self.suggestion else {
+                    return;
+                };
+                let cursor = self.cursor_point.unwrap_or(point);
+                merge_element(current, info, point, cursor);
+            }
         }
     }
 
     /// The rectangle of the bubble that describes the suggestion.
+    ///
+    /// The bubble sits above the target, at its left edge; when there is no
+    /// room above, it goes below the target. That is where the original app
+    /// puts it.
     fn suggestion_bubble_rect(&self, target: CropRegion, text: &str) -> CropRegion {
         let characters = text.chars().count() as f32;
         let width = (characters * BUBBLE_CHAR_WIDTH + BUBBLE_PADDING) as i32;
         let height = BUBBLE_HEIGHT as i32;
+        let (screen_width, screen_height) = self.capture_size();
 
-        let left = (target.right - width).clamp(0, self.capture_size().0 - width);
-        let top = (target.top - height - 6).max(0);
+        let mut top = target.top - height - 12;
+        if top < 0 {
+            top = target.bottom + 6;
+        }
+        let left = target.left.clamp(0, (screen_width - width).max(0));
+        let top = top.clamp(0, (screen_height - height).max(0));
 
         CropRegion {
             left,
@@ -1545,7 +1713,11 @@ impl Cropper {
         if !self.recognition_enabled() {
             return None;
         }
-        self.suggestion.as_ref()
+        let suggestion = self.suggestion.as_ref()?;
+        if suggestion.window.is_none() && suggestion.element.is_none() {
+            return None;
+        }
+        Some(suggestion)
     }
 
     /// Shows a temporary hint at the bottom of the screen.
@@ -1590,7 +1762,10 @@ impl Cropper {
         self.region = None;
         self.tool = Tool::Select;
         self.push_history();
-        self.set_hint("已取消选区（Esc 再按一次退出截图）");
+        // The recognition was paused by the selection; it starts again at the
+        // place the mouse is at.
+        self.resume_recognition();
+        self.set_hint("已取消选区，识别恢复（Esc 再按一次退出截图）");
         true
     }
 
@@ -1638,9 +1813,6 @@ impl Cropper {
 impl Render for Cropper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
-
-        // The results of the recognition.
-        self.collect_picks();
 
         // Take the colour the picker returned, if it has returned already.
         if let Some(receiver) = &self.color_pick {
@@ -1705,10 +1877,17 @@ impl Render for Cropper {
         let suggestion = self.drawn_suggestion().cloned();
         let suggestion_target = suggestion
             .as_ref()
-            .map(|suggestion| self.to_capture_rect(suggestion.target()));
-        let suggestion_window = suggestion
-            .as_ref()
-            .map(|suggestion| self.to_capture_rect(suggestion.window.rect));
+            .and_then(|suggestion| suggestion.target())
+            .map(|target| self.to_capture_rect(target));
+        // The window is only drawn as a dashed frame when there is an
+        // element: the dashed frame shows the window the element belongs to.
+        let suggestion_window = match &suggestion {
+            Some(suggestion) if suggestion.element.is_some() => suggestion
+                .window
+                .as_ref()
+                .map(|window| self.to_capture_rect(window.rect)),
+            _ => None,
+        };
         let suggestion_label = suggestion.as_ref().map(|suggestion| suggestion.label());
         let suggestion_bubble = match (suggestion_target, suggestion_label.as_deref()) {
             (Some(target), Some(label)) => Some(self.suggestion_bubble_rect(target, label)),

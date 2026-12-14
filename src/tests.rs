@@ -787,9 +787,11 @@ mod shared_helpers {
 
 /// The rules of the recognition.
 mod recognition {
-    use crate::pick::element::{clip_to, is_better, ElementInfo};
-    use crate::pick::window::contains;
-    use crate::ui::cropper::subtract;
+    use crate::pick::element::{clip_to, is_better, is_browser_class, is_pickable, ElementCandidate, ElementInfo};
+    use crate::pick::window::{contains, WindowInfo};
+    use crate::ui::cropper::{
+        merge_element, resolve_target, subtract, window_result_invalidates_element, Suggestion,
+    };
     use windows::Win32::Foundation::RECT;
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -810,6 +812,21 @@ mod recognition {
         }
     }
 
+    fn window(hwnd: isize, left: i32, top: i32, right: i32, bottom: i32) -> WindowInfo {
+        WindowInfo {
+            hwnd,
+            rect: rect(left, top, right, bottom),
+            title: "window".to_string(),
+        }
+    }
+
+    fn candidate(left: i32, top: i32, right: i32, bottom: i32, depth: u32) -> ElementCandidate {
+        ElementCandidate {
+            rect: rect(left, top, right, bottom),
+            depth,
+        }
+    }
+
     #[test]
     fn a_point_is_inside_a_rectangle() {
         assert!(contains(rect(10, 10, 20, 20), (10, 10)));
@@ -821,22 +838,176 @@ mod recognition {
 
     #[test]
     fn the_smaller_element_wins() {
-        let big = element(0, 0, 400, 300);
-        let small = element(10, 10, 200, 100);
+        let big = candidate(0, 0, 400, 300, 1);
+        let small = candidate(10, 10, 200, 100, 1);
 
-        assert!(is_better(&small, &None));
-        assert!(is_better(&small, &Some(big.clone())));
+        assert!(is_better(&small, &big));
         // The bigger one does not replace the smaller one.
-        assert!(!is_better(&big, &Some(small.clone())));
+        assert!(!is_better(&big, &small));
         // The same size is fine as well.
-        assert!(is_better(&small.clone(), &Some(small)));
+        assert!(!is_better(&small.clone(), &small));
+    }
+
+    #[test]
+    fn the_deeper_element_wins_when_they_are_the_same_size() {
+        let shallow = candidate(0, 0, 200, 100, 1);
+        let deep = candidate(0, 0, 200, 100, 2);
+
+        assert!(is_better(&deep, &shallow));
+        assert!(!is_better(&shallow, &deep));
     }
 
     #[test]
     fn an_element_is_clipped_to_the_visible_area_of_its_window() {
         // A page that has to be scrolled: only the visible part counts.
         let clipped = clip_to(rect(0, 0, 1200, 5000), rect(0, 0, 1200, 600));
-        assert_eq!(clipped, rect(0, 0, 1200, 600));
+        assert_eq!(clipped, Some(rect(0, 0, 1200, 600)));
+        // An element that is not visible at all is dropped.
+        assert_eq!(clip_to(rect(2000, 2000, 3000, 3000), rect(0, 0, 1200, 600)), None);
+    }
+
+    #[test]
+    fn the_title_bar_is_not_an_element() {
+        // The title bar belongs to the window: the cursor on it gives the
+        // window, not the title bar.
+        assert!(!is_pickable(
+            rect(0, 0, 800, 40),
+            windows::Win32::UI::Accessibility::UIA_TitleBarControlTypeId
+        ));
+        // A button is left out as well, even when it is big enough.
+        assert!(!is_pickable(
+            rect(0, 0, 200, 100),
+            windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId
+        ));
+    }
+
+    #[test]
+    fn the_browsers_are_recognised_by_their_class_name() {
+        assert!(is_browser_class("Chrome_WidgetWin_1"));
+        assert!(is_browser_class("Edge_WidgetWin_1"));
+        assert!(is_browser_class("MozillaWindowClass"));
+        assert!(!is_browser_class("Qt6121QWindowIcon"));
+        assert!(!is_browser_class("SDL_app"));
+        assert!(!is_browser_class("ConsoleWindowClass"));
+    }
+
+    #[test]
+    fn the_element_survives_a_mouse_move_inside_of_it() {
+        let current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: Some(element(100, 100, 300, 200)),
+            point: (150, 150),
+        };
+        let next = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: None,
+            point: (160, 160),
+        };
+
+        assert!(!window_result_invalidates_element(&current, &next));
+    }
+
+    #[test]
+    fn the_element_is_dropped_when_the_mouse_leaves_it() {
+        let current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: Some(element(100, 100, 300, 200)),
+            point: (150, 150),
+        };
+        let next = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: None,
+            point: (400, 400),
+        };
+
+        assert!(window_result_invalidates_element(&current, &next));
+    }
+
+    #[test]
+    fn the_element_is_dropped_when_another_window_is_found() {
+        let current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: Some(element(100, 100, 300, 200)),
+            point: (150, 150),
+        };
+        let next = Suggestion {
+            window: Some(window(2, 0, 0, 800, 600)),
+            element: None,
+            point: (150, 150),
+        };
+
+        assert!(window_result_invalidates_element(&current, &next));
+    }
+
+    #[test]
+    fn an_element_of_another_window_is_not_shown() {
+        let mut current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: None,
+            point: (150, 150),
+        };
+
+        // The element was found in another window.
+        let mut other = element(100, 100, 300, 200);
+        other.hwnd = 2;
+        assert!(!merge_element(&mut current, other, (150, 150), (150, 150)));
+        assert!(current.element.is_none());
+    }
+
+    #[test]
+    fn an_element_of_an_older_point_is_not_shown() {
+        let mut current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: None,
+            point: (150, 150),
+        };
+
+        // The mouse has moved on since the element was found.
+        assert!(!merge_element(
+            &mut current,
+            element(100, 100, 300, 200),
+            (150, 150),
+            (160, 160)
+        ));
+        assert!(current.element.is_none());
+    }
+
+    #[test]
+    fn an_element_of_the_current_window_is_shown() {
+        let mut current = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: None,
+            point: (150, 150),
+        };
+
+        assert!(merge_element(
+            &mut current,
+            element(100, 100, 300, 200),
+            (150, 150),
+            (150, 150)
+        ));
+        assert!(current.element.is_some());
+    }
+
+    #[test]
+    fn a_click_adopts_the_element_and_not_the_window() {
+        let suggestion = Suggestion {
+            window: Some(window(1, 0, 0, 800, 600)),
+            element: Some(element(100, 100, 300, 200)),
+            point: (150, 150),
+        };
+
+        assert_eq!(
+            resolve_target(&suggestion, (150, 150)),
+            Some(rect(100, 100, 300, 200))
+        );
+        // A click outside of the element falls back to the window.
+        assert_eq!(
+            resolve_target(&suggestion, (500, 500)),
+            Some(rect(0, 0, 800, 600))
+        );
+        // A click outside of everything adopts nothing.
+        assert_eq!(resolve_target(&suggestion, (900, 900)), None);
     }
 
     #[test]
@@ -1064,7 +1235,7 @@ mod element_picking {
     use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, WNDCLASSW, WS_CHILD, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
     };
     use windows::Win32::Foundation::RECT;
 
@@ -1142,13 +1313,13 @@ mod element_picking {
     }
 
     #[test]
-    fn an_element_is_found_in_a_window() {
+    fn the_content_area_of_a_window_is_found() {
         let Some((hwnd, host, point)) = window_with_a_label() else {
             panic!("the test window could not be created");
         };
 
-        // The window may need a moment before the accessibility tree shows
-        // its children, so the pick is repeated for a while.
+        // The window may need a moment before it is on the screen, so the
+        // pick is repeated for a while.
         let mut element = None;
         for _ in 0..40 {
             element = pick_element(hwnd, point, host);
@@ -1159,16 +1330,106 @@ mod element_picking {
         }
         assert!(
             element.is_some(),
-            "the element under the mouse was not found"
+            "the content area of the window was not found"
         );
 
         let element = element.unwrap();
-        // The element has to be the label, not the whole window.
+        // The content of an ordinary application is the window without its
+        // title bar: it is smaller than the window and inside it.
         assert!(
-            element.rect.right - element.rect.left <= host.right - host.left,
-            "the element is bigger than the window: {:?}",
+            element.rect.left >= host.left && element.rect.top >= host.top,
+            "the content area is outside of the window: {:?}",
             element.rect
         );
+        assert!(
+            element.rect.right <= host.right && element.rect.bottom <= host.bottom,
+            "the content area reaches out of the window: {:?}",
+            element.rect
+        );
+        assert!(
+            element.rect.bottom - element.rect.top < host.bottom - host.top,
+            "the title bar is still part of the content area: {:?}",
+            element.rect
+        );
+        assert_eq!(element.kind, "内容区域");
+    }
+
+    /// A window without a title bar, with a big static text in it.
+    fn window_without_a_title_bar() -> Option<(isize, RECT, (i32, i32))> {
+        let module = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?;
+        let instance = HINSTANCE(module.0);
+
+        let class = crate::win::class::register(
+            "SnapAllV2ElementTestBorderlessWindow",
+            WNDCLASSW {
+                lpfnWndProc: Some(window_proc),
+                hInstance: instance,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+
+        let parent = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                class.name(),
+                PCWSTR::null(),
+                WS_POPUP | WS_VISIBLE,
+                0,
+                0,
+                400,
+                300,
+                None,
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+
+        let static_class: Vec<u16> = "STATIC".encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(static_class.as_ptr()),
+                PCWSTR::null(),
+                WS_CHILD | WS_VISIBLE,
+                20,
+                20,
+                300,
+                200,
+                Some(parent),
+                None,
+                Some(instance),
+                None,
+            )
+        }
+        .ok()?;
+
+        let host = RECT {
+            left: 0,
+            top: 0,
+            right: 400,
+            bottom: 300,
+        };
+        Some((parent.0 as isize, host, (170, 120)))
+    }
+
+    #[test]
+    fn a_window_without_a_title_bar_gives_the_whole_window() {
+        let Some((hwnd, host, point)) = window_without_a_title_bar() else {
+            panic!("the test window could not be created");
+        };
+
+        // A window without a title bar has no frame around its content, so
+        // there is nothing to pick inside it: the window itself is the answer.
+        for _ in 0..40 {
+            if pick_element(hwnd, point, host).is_none() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("an element was picked inside a window without a title bar");
     }
 }
 
@@ -1198,7 +1459,7 @@ mod picker {
             "the window under the point was not found directly either"
         );
 
-        let picker = Picker::start();
+        let mut picker = Picker::start();
         picker.request(point);
 
         let mut found = None;

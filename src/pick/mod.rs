@@ -4,6 +4,9 @@
 //! its own, the element needs the other application to answer, so it runs on a
 //! second one. That second thread can get stuck when the other application
 //! does not pump its messages; a watchdog replaces it then.
+//!
+//! The element is always looked for in the window that the window pick just
+//! found, so that the element and the window suggestion belong together.
 
 pub mod element;
 pub mod window;
@@ -11,6 +14,7 @@ pub mod window;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::RECT;
 
 /// How long a pick may take before its worker is replaced, in milliseconds.
 const STALL_TIMEOUT_MS: u64 = 2500;
@@ -23,9 +27,22 @@ const MAX_WORKERS: u32 = 2;
 #[derive(Clone, Debug)]
 pub enum PickResult {
     /// The window under the mouse.
-    Window { info: window::WindowInfo },
+    ///
+    /// `info` is `None` when there is no window under the mouse: the desktop
+    /// and the task bar are left out, and the mouse may be over them. The
+    /// result is published anyway, so that the suggestion of the window that
+    /// was there before disappears.
+    Window {
+        info: Option<window::WindowInfo>,
+        /// The point the window was looked for.
+        point: (i32, i32),
+    },
     /// The element under the mouse, inside a window.
-    Element { info: element::ElementInfo },
+    Element {
+        info: element::ElementInfo,
+        /// The point the element was looked for.
+        point: (i32, i32),
+    },
 }
 
 impl PickResult {
@@ -33,8 +50,8 @@ impl PickResult {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn hwnd(&self) -> isize {
         match self {
-            PickResult::Window { info } => info.hwnd,
-            PickResult::Element { info } => info.hwnd,
+            PickResult::Window { info, .. } => info.as_ref().map(|info| info.hwnd).unwrap_or(0),
+            PickResult::Element { info, .. } => info.hwnd,
         }
     }
 }
@@ -44,6 +61,17 @@ impl PickResult {
 struct Request {
     /// The point of the mouse, in screen pixels.
     point: (i32, i32),
+}
+
+/// A request to look for an element inside a window.
+#[derive(Clone, Copy, Debug)]
+struct ElementRequest {
+    /// The point of the mouse, in screen pixels.
+    point: (i32, i32),
+    /// The window the element is looked for in.
+    hwnd: isize,
+    /// The visible area of that window.
+    host: RECT,
 }
 
 /// The state of the element workers.
@@ -58,16 +86,15 @@ struct ElementState {
 
 /// The background picker.
 pub struct Picker {
-    window_requests: async_channel::Sender<Request>,
-    element_requests: async_channel::Sender<Request>,
-    results: async_channel::Receiver<PickResult>,
+    requests: async_channel::Sender<Request>,
+    results: Option<async_channel::Receiver<PickResult>>,
     stop: Arc<AtomicBool>,
 }
 
 impl Picker {
     /// Starts the picker.
     pub fn start() -> Self {
-        let (window_requests, window_receiver) = async_channel::bounded(32);
+        let (requests, request_receiver) = async_channel::bounded(32);
         let (element_requests, element_receiver) = async_channel::bounded(32);
         let (results_sender, results) = async_channel::unbounded();
         let stop = Arc::new(AtomicBool::new(false));
@@ -75,8 +102,14 @@ impl Picker {
         // The window pick is fast and never blocks.
         let window_stop = stop.clone();
         let window_sender = results_sender.clone();
+        let window_elements = element_requests.clone();
         spawn("snapall-pick-window", move || {
-            window_worker(window_receiver, window_sender, window_stop)
+            window_worker(
+                request_receiver,
+                window_elements,
+                window_sender,
+                window_stop,
+            )
         });
 
         // The element pick talks to another process, so it runs on its own
@@ -106,20 +139,18 @@ impl Picker {
         let watchdog_stop = stop.clone();
         let watchdog_sender = results_sender.clone();
         let watchdog_state = state.clone();
-        let watchdog_requests = element_receiver_for_watchdog;
         spawn("snapall-pick-watchdog", move || {
             watchdog(
                 watchdog_state,
-                watchdog_requests,
+                element_receiver_for_watchdog,
                 watchdog_sender,
                 watchdog_stop,
             )
         });
 
         Picker {
-            window_requests,
-            element_requests,
-            results,
+            requests,
+            results: Some(results),
             stop,
         }
     }
@@ -130,13 +161,23 @@ impl Picker {
     /// asks again.
     pub fn request(&self, point: (i32, i32)) {
         let request = Request { point };
-        let _ = self.window_requests.try_send(request);
-        let _ = self.element_requests.try_send(request);
+        let _ = self.requests.try_send(request);
+    }
+
+    /// Takes the channel the results arrive on.
+    ///
+    /// The channel is handed over to whoever shows the results; the picker
+    /// itself does not read them.
+    pub fn take_results(&mut self) -> Option<async_channel::Receiver<PickResult>> {
+        self.results.take()
     }
 
     /// Takes the next result, if there is one.
-    pub fn try_next(&self) -> Option<PickResult> {
-        self.results.try_recv().ok()
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn try_next(&mut self) -> Option<PickResult> {
+        self.results
+            .as_ref()
+            .and_then(|results| results.try_recv().ok())
     }
 
     /// Stops the picker.
@@ -154,6 +195,7 @@ impl Drop for Picker {
 /// Picks the window under the mouse.
 fn window_worker(
     requests: async_channel::Receiver<Request>,
+    elements: async_channel::Sender<ElementRequest>,
     results: async_channel::Sender<PickResult>,
     stop: Arc<AtomicBool>,
 ) {
@@ -167,16 +209,33 @@ fn window_worker(
         while let Ok(newer) = requests.try_recv() {
             request = newer;
         }
-        if let Some(info) = window::pick_window(request.point) {
-            // The channel is unbounded, so this never fails.
-            let _ = results.try_send(PickResult::Window { info });
-        }
+
+        let info = window::pick_window(request.point);
+        // The channel is unbounded, so this never fails. The result is
+        // published even when there is no window: the suggestion of the
+        // window that was there before has to disappear.
+        let _ = results.try_send(PickResult::Window {
+            info: info.clone(),
+            point: request.point,
+        });
+
+        let Some(info) = info else {
+            continue;
+        };
+
+        // The element is looked for in the window that was just found: the
+        // two suggestions always belong together.
+        let _ = elements.try_send(ElementRequest {
+            point: request.point,
+            hwnd: info.hwnd,
+            host: info.rect,
+        });
     }
 }
 
 /// Picks the element under the mouse.
 fn element_worker(
-    requests: async_channel::Receiver<Request>,
+    requests: async_channel::Receiver<ElementRequest>,
     results: async_channel::Sender<PickResult>,
     stop: Arc<AtomicBool>,
     state: Arc<ElementState>,
@@ -205,13 +264,7 @@ fn element_worker(
 
         state.started.store(now_millis(), Ordering::SeqCst);
 
-        let found = window::pick_window(request.point).and_then(|info| {
-            element::pick_element(info.hwnd, request.point, info.rect)
-                .map(|mut element| {
-                    element.hwnd = info.hwnd;
-                    element
-                })
-        });
+        let found = element::pick_element(request.hwnd, request.point, request.host);
 
         state.started.store(0, Ordering::SeqCst);
 
@@ -223,7 +276,10 @@ fn element_worker(
 
         if let Some(info) = found {
             // The channel is unbounded, so this never fails.
-            let _ = results.try_send(PickResult::Element { info });
+            let _ = results.try_send(PickResult::Element {
+                info,
+                point: request.point,
+            });
         }
     }
 }
@@ -231,7 +287,7 @@ fn element_worker(
 /// Replaces an element worker that got stuck.
 fn watchdog(
     state: Arc<ElementState>,
-    requests: async_channel::Receiver<Request>,
+    requests: async_channel::Receiver<ElementRequest>,
     results: async_channel::Sender<PickResult>,
     stop: Arc<AtomicBool>,
 ) {

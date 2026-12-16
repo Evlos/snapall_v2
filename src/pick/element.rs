@@ -51,7 +51,7 @@ const CONTENT_AREA: &str = "内容区域";
 
 /// The control types that are too small to be worth picking.
 ///
-/// The original app leaves them out, so that the panel around a button is
+/// The app leaves them out, so that the panel around a button is
 /// offered instead of the button itself.
 ///
 /// The title bar is in there as well: it belongs to the window, not to the
@@ -149,7 +149,7 @@ pub fn pick_element(hwnd: isize, point: (i32, i32), host: RECT) -> Option<Elemen
     // A browser: the web page is one block. The innards of the page (the
     // text blocks, the table cells) are exposed as elements as well, and
     // they are smaller than the page, so the "smallest wins" rule would pick
-    // them instead of the page. The original app gives the page as one
+    // them instead of the page. The app gives the page as one
     // block.
     //
     // SAFETY: the automation object is created and used on this thread only.

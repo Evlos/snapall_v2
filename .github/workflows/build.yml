@@ -134,7 +134,7 @@ jobs:
           files: artifacts/*
           generate_release_notes: true
           body: |
-            Windows 截图工具（Rust + GPUI 重写版）。
+            Windows 截图工具。
 
             * `snapall_v2-x86_64-pc-windows-msvc.zip` —— 解压后直接运行 `snapall_v2.exe`
             * 默认以管理员身份启动（可在设置里关掉）

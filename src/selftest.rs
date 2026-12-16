@@ -1,7 +1,7 @@
 //! The command line self tests.
 //!
 //! They prove the behaviour of the app without a user in front of it, the
-//! same way the original app does it: every mode prints one line per
+//! same way the app does it: every mode prints one line per
 //! assertion and the exit code is 0 when everything passed.
 
 use crate::capture::screen::capture_virtual_screen;

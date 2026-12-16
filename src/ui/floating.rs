@@ -5,7 +5,8 @@
 //! GPUI shell: it can be dragged around, zoomed with the mouse wheel, and it
 //! closes itself when the user dismisses it.
 //!
-//! This is a port of `floatwin.cpp` of the original app.
+//! The picture is shown through GDI, so that it can be stretched onto the
+//! window without a copy per frame.
 
 use crate::image::BgraImage;
 use anyhow::{anyhow, Result};
@@ -44,7 +45,7 @@ const MENU_COPY: usize = 101;
 const MENU_TOPMOST: usize = 102;
 const MENU_CLOSE: usize = 103;
 
-/// The original app is Chinese; keep its wording.
+/// The app is Chinese; keep its wording.
 const LABEL_SAVE: &str = "保存截图";
 const LABEL_COPY: &str = "复制到剪贴板";
 const LABEL_TOPMOST: &str = "始终置顶";
@@ -79,9 +80,8 @@ struct FloatingWindow {
 
 /// A 32-bpp top-down BGRA DIB selected into a memory device context.
 ///
-/// This is the equivalent of the original app's `Bitmap32`: the picture is
-/// kept in GDI memory so that it can be stretched onto the window without
-/// copying it first.
+/// The picture is kept in GDI memory so that it can be stretched onto the
+/// window without copying it first.
 struct SourceBitmap {
     dc: HDC,
     dib: HBITMAP,

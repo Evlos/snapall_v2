@@ -198,11 +198,49 @@ def extended_frame_rect(hwnd):
 
 
 def virtual_screen_size():
-    user32.GetSystemMetrics.restype = ctypes.c_int
-    width = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-    height = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-    return width, height
+    """The size of the whole desktop, in the pixels the app captures.
 
+    The app sums up the rectangles of the monitors, so the check has to do
+    the same. `GetSystemMetrics` would answer in logical pixels, which are
+    not the pixels of a picture.
+    """
+    monitors = []
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+    def callback(hmonitor, hdc, lprc, data):
+        info = wt.MONITORINFO()
+        info.cbSize = ctypes.sizeof(info)
+        if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
+            monitors.append((info.rcMonitor.left, info.rcMonitor.top,
+                             info.rcMonitor.right, info.rcMonitor.bottom))
+        return True
+
+    user32.EnumDisplayMonitors.restype = wt.BOOL
+    user32.EnumDisplayMonitors.argtypes = [None, None, callback, 0]
+    user32.GetMonitorInfoW.restype = wt.BOOL
+    user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(wt.MONITORINFO)]
+    user32.EnumDisplayMonitors(None, None, callback, 0)
+    if not monitors:
+        user32.GetSystemMetrics.restype = ctypes.c_int
+        return user32.GetSystemMetrics(78), user32.GetSystemMetrics(79)
+
+    left = min(monitor[0] for monitor in monitors)
+    top = min(monitor[1] for monitor in monitors)
+    right = max(monitor[2] for monitor in monitors)
+    bottom = max(monitor[3] for monitor in monitors)
+    return right - left, bottom - top
+
+
+def client_rect(hwnd):
+    """The client area of the window, in screen pixels."""
+    rect = wt.RECT()
+    if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+        return None
+    origin = wt.POINT(0, 0)
+    if not user32.ClientToScreen(hwnd, ctypes.byref(origin)):
+        return None
+    return (origin.x, origin.y, origin.x + rect.right - rect.left,
+            origin.y + rect.bottom - rect.top)
 
 def suitable_target(hwnd, self_pid):
     """Whether the window may be used as the capture target."""
@@ -317,6 +355,12 @@ def run_e2e(args):
     elevate = read_setting("Elevate", 1)
     write_setting("Elevate", 0)
 
+    # The picture of the active window can leave the title bar and the frame
+    # out. The test says which of the two it wants, so that the size of the
+    # picture is known.
+    exclude_frame = read_setting("ExcludeFrame", 1)
+    write_setting("ExcludeFrame", 0)
+
     exe_name = os.path.basename(exe)
     kill_stale_instances(exe_name)
 
@@ -339,7 +383,7 @@ def run_e2e(args):
             "rect=%s" % ((icon.left, icon.top, icon.right, icon.bottom),),
         )
 
-        # Another application may own the hotkey (the original app does, for
+        # Another application may own the hotkey (the app does, for
         # example). The capture itself is then triggered through the tray
         # menu, which is the same code path.
         time.sleep(1.0)
@@ -349,7 +393,7 @@ def run_e2e(args):
         else:
             log("INFO another application owns the Print Screen hotkey;")
             log("INFO the capture is triggered through the tray menu instead")
-            log("INFO close the other application (the original SnapAll.exe for")
+            log("INFO close the other application (an older SnapAll.exe for")
             log("INFO example) to test the hotkey itself")
 
         # The window that is in the foreground is the capture target.
@@ -360,7 +404,8 @@ def run_e2e(args):
         rect = extended_frame_rect(target)
         expected = (rect.right - rect.left, rect.bottom - rect.top)
         log("PASS there-is-a-suitable-target-in-the-foreground")
-
+        log("INFO the-capture-target size=%dx%d exclude-frame=%s"
+            % (expected[0], expected[1], exclude_frame))
         before = list_jpgs(root)
         since = time.time() - 1
 

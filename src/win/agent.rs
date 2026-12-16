@@ -60,7 +60,7 @@ const MENU_SETTINGS: usize = 1003;
 const MENU_EXIT: usize = 1004;
 const MENU_ACTIVE_WINDOW: usize = 1005;
 
-// The original app is Chinese; keep its wording.
+// The app is Chinese; keep its wording.
 const LABEL_REGION: &str = "区域截图";
 const LABEL_ACTIVE_WINDOW: &str = "活动窗口截图";
 const LABEL_FULL: &str = "整屏截图";
@@ -362,7 +362,7 @@ unsafe extern "system" fn default_window_proc(
 /// The entries of the tray menu: their command id and their text.
 ///
 /// The text of the two hotkey entries shows the shortcut behind them, the
-/// same way the original app does it.
+/// same way the app does it.
 pub fn tray_menu_entries(config: &Settings) -> Vec<(usize, String)> {
     vec![
         (
@@ -433,7 +433,7 @@ fn show_tray_menu(window: HWND) {
         }
     };
 
-    // The menu shows the hotkeys behind the entries, like the original app.
+    // The menu shows the hotkeys behind the entries, like the app.
     let config = Settings::load();
     let entries = tray_menu_entries(&config);
     let region = wide(&entries[0].1);
@@ -476,8 +476,8 @@ fn show_tray_menu(window: HWND) {
         let _ = PostMessageW(Some(window), WM_NULL, WPARAM(0), LPARAM(0));
 
         if selected.0 != 0 {
-            // The menu dispatches through WM_COMMAND, exactly like the
-            // original app, so there is a single place that maps ids.
+            // The menu dispatches through WM_COMMAND, so there is a single
+            // place that maps ids.
             let _ = PostMessageW(
                 Some(window),
                 WM_COMMAND,

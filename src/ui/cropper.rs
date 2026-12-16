@@ -198,7 +198,7 @@ pub fn subtract(rect: CropRegion, hole: CropRegion) -> Vec<CropRegion> {
 /// Clamps the region into the bounds of the capture.
 ///
 /// A selection may never leave the captured screen: a region outside of it
-/// cannot be rendered, and the original app clamps it as well.
+/// cannot be rendered, and the app clamps it as well.
 pub fn clamp_region(region: CropRegion, width: i32, height: i32) -> CropRegion {
     let mut clamped = region;
     clamped.left = clamped.left.clamp(0, width);
@@ -436,7 +436,7 @@ pub fn pick_bubble_rect(
     candidates[2]
 }
 
-/// The toolbar buttons, in the order the original draws them.
+/// The toolbar buttons, in the order they are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolButton {
     Color,
@@ -697,7 +697,7 @@ impl Suggestion {
 
 /// Whether a new window result makes the element that is shown obsolete.
 ///
-/// The rules are the ones of the original app:
+/// The rules are the ones of the app:
 ///
 /// ① the window appeared, disappeared or is another one: the element
 ///    belongs to the window that was there before, so it is dropped;
@@ -1253,7 +1253,7 @@ impl Cropper {
             // the balloon tells the user that the clipboard has the picture.
             crate::win::agent::notify("已复制到剪贴板");
 
-            // The original app shows the thumbnail as well, so that the user
+            // The app shows the thumbnail as well, so that the user
             // sees what was copied.
             if let Err(error) =
                 crate::win::effects::show_save_thumbnail(&image, self.selection_screen_rect())
@@ -1478,7 +1478,7 @@ impl Cropper {
             }
         }
 
-        // A double click inside the selection saves it, like the original app.
+        // A double click inside the selection saves it, like the app.
         if click_count >= 2 {
             let point = self.device_point(window, position);
             if self.hit_button(point).is_some() {
@@ -1682,7 +1682,7 @@ impl Cropper {
     /// The rectangle of the bubble that describes the suggestion.
     ///
     /// The bubble sits above the target, at its left edge; when there is no
-    /// room above, it goes below the target. That is where the original app
+    /// room above, it goes below the target. That is where the app
     /// puts it.
     fn suggestion_bubble_rect(&self, target: CropRegion, text: &str) -> CropRegion {
         let characters = text.chars().count() as f32;
@@ -1751,7 +1751,7 @@ impl Cropper {
 
     /// Cancels the selection and returns to the selection mode.
     ///
-    /// The original app uses this for the right mouse button *and* for the
+    /// The app uses this for the right mouse button *and* for the
     /// escape key, so that both entrances behave exactly the same. It reports
     /// whether there was a selection to cancel.
     fn cancel_selection(&mut self) -> bool {
@@ -2134,7 +2134,7 @@ fn paint_scene(
 ) {
     let to = |device: f32| px(device / scale);
 
-    // The veil. The original dims the background by a factor of 145/255,
+    // The veil. The background is dimmed by a factor of 145/255,
     // which is the same as painting black with an alpha of 110/255 over it.
     // The veil covers everything *except* the selection, so that the selected
     // area keeps its full brightness.
@@ -2517,7 +2517,7 @@ fn paint_button_icon(
     let bottom = top + f32::from(bounds.size.height);
     let inset = 8.0 / scale;
 
-    // The disabled colour is the one the original app uses for the buttons
+    // The disabled colour is the one the app uses for the buttons
     // that cannot be used.
     let color: gpui::Hsla = match button {
         ToolButton::Arrow => gpui::rgba(0xe0e0e8ff).into(),

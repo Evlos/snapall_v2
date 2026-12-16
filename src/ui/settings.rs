@@ -4,8 +4,7 @@
 //! resource, so the system draws the frame, the title bar and the buttons
 //! itself, scales the whole layout with the DPI of the monitor the dialog
 //! is on, and provides the keyboard handling (Tab, Enter, Esc). The two
-//! hotkey buttons capture their keys through `SetWindowSubclass`, the
-//! component the original app used as well.
+//! hotkey buttons capture their keys through `SetWindowSubclass`.
 //!
 //! The dialog runs on a thread of its own and hands the result over a
 //! channel, so that the GPUI thread is never blocked by it.

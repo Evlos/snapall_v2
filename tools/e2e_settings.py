@@ -6,7 +6,7 @@ What this proves:
 
   1. The app starts and keeps running with a tray icon.
   2. The settings window opens from the tray menu and holds every control the
-     original app has: the save directory, the JPEG quality, the colour, the
+     app has: the save directory, the JPEG quality, the colour, the
      two hotkeys, the three switches and the buttons.
   3. The hotkey recording really records: pressing Ctrl+F9 while the hotkey
      button has the focus changes the button and the registry.

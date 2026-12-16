@@ -1,7 +1,7 @@
 //! Persistent settings, stored under `HKCU\Software\SnapAll`.
 //!
-//! The value names match the original C++ app exactly so that an existing
-//! installation keeps its customisations.
+//! The value names are stable, so that an existing installation keeps its
+//! customisations.
 
 use anyhow::{anyhow, Context, Result};
 use windows::core::PCWSTR;
@@ -85,7 +85,7 @@ impl Settings {
 
         // A missing or unreadable value must leave the default alone: reading
         // "0" out of a failed lookup is what turned the mark colour black in
-        // the original app.
+        // the app.
         if let Some(value) = read_dword("MarkColor") {
             settings.mark_color = value;
         }

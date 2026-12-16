@@ -58,6 +58,40 @@ impl BgraImage {
         self.data[i..i + 4].copy_from_slice(&bgra);
     }
 
+    /// Whether every pixel of the picture has the same colour.
+    ///
+    /// Such a picture carries no information: a window that cannot draw
+    /// itself fills the bitmap with one colour, and the compositor hands
+    /// out a blank surface for a window that has not presented anything yet.
+    /// The alpha channel is left out of the comparison, because it is not
+    /// reliable in every capture path.
+    pub fn is_flat(&self) -> bool {
+        let mut pixels = self.data.chunks_exact(4);
+        let Some(first) = pixels.next() else {
+            return true;
+        };
+        pixels.all(|px| px[0] == first[0] && px[1] == first[1] && px[2] == first[2])
+    }
+
+    /// Whether every pixel of the picture is black.
+    ///
+    /// `PrintWindow` reports success while drawing nothing at all, so this is
+    /// how a window that cannot render itself is recognised.
+    pub fn is_all_black(&self) -> bool {
+        self.is_flat() && self.data[0] == 0 && self.data[1] == 0 && self.data[2] == 0
+    }
+
+    /// Makes every pixel opaque.
+    ///
+    /// The compositor hands out its frames with an alpha channel that says
+    /// nothing, and a picture with a transparent pixel would show up as a
+    /// hole in the thumbnail and in the clipboard.
+    pub fn set_opaque_alpha(&mut self) {
+        for px in self.data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+    }
+
     /// Crop a sub-rectangle. The rectangle is clipped to the image bounds.
     pub fn crop(&self, x: i32, y: i32, width: u32, height: u32) -> Option<BgraImage> {
         let x0 = x.max(0) as u32;

@@ -5,7 +5,7 @@ use tiny_skia::{
     Color, IntSize, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Shader, Stroke, Transform,
 };
 
-/// Pen width used by the original GDI drawing code.
+/// Pen width used by the GDI drawing code.
 pub const PEN_WIDTH: f32 = 3.0;
 
 /// The kind of annotation.
@@ -39,9 +39,8 @@ pub struct MarkSegment {
 /// The geometry of a mark: the lines that have to be drawn.
 ///
 /// The preview on the screen and the saved image both use this, so that the
-/// two cannot drift apart. The geometry follows the original `DrawMark` and
-/// `DrawArrow`: a rectangle is stroked as an outline, an arrow is a shaft
-/// from `a` to `b` plus two barbs at `b`.
+/// two cannot drift apart. The geometry: a rectangle is stroked as an
+/// outline, an arrow is a shaft from `a` to `b` plus two barbs at `b`.
 pub fn mark_segments(mark: Mark) -> Vec<MarkSegment> {
     let (ax, ay) = (mark.a.0, mark.a.1);
     let (bx, by) = (mark.b.0, mark.b.1);
@@ -96,7 +95,7 @@ pub fn mark_segments(mark: Mark) -> Vec<MarkSegment> {
                 const ANGLE: f32 = 0.45;
                 for sign in [1.0f32, -1.0] {
                     let (rx, ry) = rotate(ux, uy, ANGLE * sign);
-                    // The original truncates the barb end point to whole pixels.
+                    // The barb end point is truncated to whole pixels.
                     let ex = (bx - head_len * rx).trunc();
                     let ey = (by - head_len * ry).trunc();
                     segments.push(MarkSegment {
@@ -112,9 +111,8 @@ pub fn mark_segments(mark: Mark) -> Vec<MarkSegment> {
 
 /// Rasterises the marks onto the image, in place.
 ///
-/// The geometry follows the original `DrawMark`/`DrawArrow`: a rectangle is
-/// stroked as an outline, an arrow is a shaft from `a` to `b` plus two barbs
-/// at `b`.
+/// The geometry: a rectangle is stroked as an outline, an arrow is a shaft
+/// from `a` to `b` plus two barbs at `b`.
 pub fn draw_marks(image: &mut BgraImage, marks: &[Mark]) {
     if image.is_empty() || marks.is_empty() {
         return;

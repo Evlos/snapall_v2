@@ -1610,5 +1610,38 @@ mod window_capture {
             without_frame.image.width,
             without_frame.image.height
         );
+
+        // The picture is exactly the region that was asked for: the visible
+        // frame of the window, or its client area.
+        let frame = crate::win::window::window_bounds(crate::capture::to_hwnd(hwnd))
+            .expect("the window has no frame");
+        let client = crate::win::window::client_bounds(crate::capture::to_hwnd(hwnd))
+            .expect("the window has no client area");
+        assert_eq!(
+            with_frame.image.width as i32,
+            frame.right - frame.left,
+            "the picture with the frame is not the size of the frame"
+        );
+        assert_eq!(
+            with_frame.image.height as i32,
+            frame.bottom - frame.top,
+            "the picture with the frame is not the size of the frame"
+        );
+        assert_eq!(
+            without_frame.image.width as i32,
+            client.right - client.left,
+            "the picture without the frame is not the size of the client area"
+        );
+        assert_eq!(
+            without_frame.image.height as i32,
+            client.bottom - client.top,
+            "the picture without the frame is not the size of the client area"
+        );
+
+        // And the picture starts where the region starts.
+        assert_eq!(with_frame.origin_x, frame.left);
+        assert_eq!(with_frame.origin_y, frame.top);
+        assert_eq!(without_frame.origin_x, client.left);
+        assert_eq!(without_frame.origin_y, client.top);
     }
 }

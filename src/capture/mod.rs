@@ -108,20 +108,6 @@ impl DibSurface {
         self.dc
     }
 
-    /// Whether every colour channel of every pixel is zero.
-    ///
-    /// `PrintWindow` reports success while filling the DC with black for
-    /// windows it cannot render, so this is how a useless frame is detected.
-    pub(crate) fn is_all_black(&self) -> bool {
-        let len = (self.width as usize) * (self.height as usize) * 4;
-        // SAFETY: the DIB owns `width * height * 4` bytes and stays alive for
-        // the lifetime of the surface.
-        let pixels = unsafe { std::slice::from_raw_parts(self.bits, len) };
-        pixels
-            .chunks_exact(4)
-            .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0)
-    }
-
     /// Copies the DIB into a top-down BGRA image with an opaque alpha channel.
     pub(crate) fn to_image(&self) -> BgraImage {
         let len = (self.width as usize) * (self.height as usize) * 4;

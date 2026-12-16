@@ -177,7 +177,7 @@ fn capture_region(cx: &mut App) {
 
 /// Captures the window that currently has the focus and saves it right away.
 fn capture_active_window(cx: &mut App) {
-    // The rules of the original app: the foreground window, but never one of
+    // The rules of the app: the foreground window, but never one of
     // our own windows, and never a window that cannot be shown.
     let Some(hwnd) = crate::win::window::resolve_active_window() else {
         eprintln!("[snapall] there is no active window to capture");

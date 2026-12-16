@@ -1,6 +1,6 @@
 //! Choosing the window that a screenshot is taken of.
 //!
-//! The rules are the ones of the original app:
+//! The rules are the ones of the app:
 //!
 //! * the window of the foreground application is taken, but never one of our
 //!   own windows — a global hotkey can fire while one of them is in front;
@@ -103,6 +103,23 @@ pub fn window_bounds(hwnd: HWND) -> Option<RECT> {
         return Some(rect);
     }
     None
+}
+
+/// The whole window, including the invisible resize border.
+///
+/// `PrintWindow` draws the window with the origin of this rectangle in the
+/// top left corner of the bitmap, so the picture has to be cut out of it
+/// afterwards.
+pub fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: the rectangle is a valid out-parameter.
+    if !unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
+        return None;
+    }
+    if rect.right <= rect.left || rect.bottom <= rect.top {
+        return None;
+    }
+    Some(rect)
 }
 
 /// The client area of the window, in screen pixels.

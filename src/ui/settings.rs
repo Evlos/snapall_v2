@@ -346,25 +346,19 @@ unsafe extern "system" fn hotkey_subclass(
     };
 
     match message {
-        WM_GETDLGCODE => {
-            if state.recording.is_some() {
-                // Take every key, so that the dialog manager leaves it alone.
-                return LRESULT(DLGC_WANTALLKEYS as isize);
-            }
+        WM_GETDLGCODE if state.recording.is_some() => {
+            // Take every key, so that the dialog manager leaves it alone.
+            return LRESULT(DLGC_WANTALLKEYS as isize);
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => {
-            if state.recording.is_some() {
-                // The virtual key code is the message's wParam.
-                unsafe { record_hotkey(state, button, (wparam.0 & 0xFF) as u32) };
-                return LRESULT(0);
-            }
+        WM_KEYDOWN | WM_SYSKEYDOWN if state.recording.is_some() => {
+            // The virtual key code is the message's wParam.
+            unsafe { record_hotkey(state, button, (wparam.0 & 0xFF) as u32) };
+            return LRESULT(0);
         }
-        WM_KEYUP | WM_SYSKEYUP => {
-            if state.recording.is_some() {
-                // The button must not see the key come up either: it would
-                // press itself.
-                return LRESULT(0);
-            }
+        WM_KEYUP | WM_SYSKEYUP if state.recording.is_some() => {
+            // The button must not see the key come up either: it would
+            // press itself.
+            return LRESULT(0);
         }
         _ => {}
     }

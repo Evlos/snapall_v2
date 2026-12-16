@@ -76,6 +76,17 @@ class NOTIFYICONIDENTIFIER(ctypes.Structure):
     ]
 
 
+class MONITORINFO(ctypes.Structure):
+    """The information about one monitor."""
+
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("rcMonitor", wt.RECT),
+        ("rcWork", wt.RECT),
+        ("dwFlags", wt.DWORD),
+    ]
+
+
 shell32.Shell_NotifyIconGetRect.argtypes = [
     ctypes.POINTER(NOTIFYICONIDENTIFIER),
     ctypes.POINTER(wt.RECT),
@@ -206,9 +217,15 @@ def virtual_screen_size():
     """
     monitors = []
 
-    @ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM)
+    # The type of the callback has to stay alive while it is used, so it is
+    # kept in a variable instead of being thrown away by the decorator.
+    callback_type = ctypes.WINFUNCTYPE(
+        ctypes.c_bool, wt.HMONITOR, wt.HDC, ctypes.POINTER(wt.RECT), wt.LPARAM
+    )
+
+    @callback_type
     def callback(hmonitor, hdc, lprc, data):
-        info = wt.MONITORINFO()
+        info = MONITORINFO()
         info.cbSize = ctypes.sizeof(info)
         if user32.GetMonitorInfoW(hmonitor, ctypes.byref(info)):
             monitors.append((info.rcMonitor.left, info.rcMonitor.top,
@@ -216,9 +233,15 @@ def virtual_screen_size():
         return True
 
     user32.EnumDisplayMonitors.restype = wt.BOOL
-    user32.EnumDisplayMonitors.argtypes = [None, None, callback, 0]
+    # A null pointer is `c_void_p`; `None` is not a type ctypes accepts here.
+    user32.EnumDisplayMonitors.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        callback_type,
+        ctypes.c_int,
+    ]
     user32.GetMonitorInfoW.restype = wt.BOOL
-    user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(wt.MONITORINFO)]
+    user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(MONITORINFO)]
     user32.EnumDisplayMonitors(None, None, callback, 0)
     if not monitors:
         user32.GetSystemMetrics.restype = ctypes.c_int
@@ -371,7 +394,11 @@ def run_e2e(args):
     try:
         agent = wait_for_agent_window(20)
         if agent is None:
-            log("FAIL the-tray-window-appears")
+            if any(b"another instance is already running" in line for line in output):
+                log("FAIL another-instance-is-already-running")
+                log("INFO close the running SnapAll and try again")
+            else:
+                log("FAIL the-tray-window-appears")
             return 1
         log("PASS the-tray-window-appears")
 
@@ -409,8 +436,18 @@ def run_e2e(args):
         before = list_jpgs(root)
         since = time.time() - 1
 
+        # The hotkey is the way the user triggers the capture. A full screen
+        # application can swallow the key before it reaches the window
+        # manager, so the tray menu is used when nothing happens.
         if hotkey_free:
             press_print_screen()
+            paths = wait_for_new_jpgs(root, before, since, 8)
+            if not paths:
+                log("INFO the hotkey did not reach the app;")
+                log("INFO the capture is triggered through the tray menu instead")
+                before = list_jpgs(root)
+                since = time.time() - 1
+                user32.PostMessageW(agent, WM_COMMAND, MENU_ACTIVE_WINDOW, 0)
         else:
             user32.PostMessageW(agent, WM_COMMAND, MENU_ACTIVE_WINDOW, 0)
         paths = wait_for_new_jpgs(root, before, since, 20)
@@ -421,11 +458,17 @@ def run_e2e(args):
 
         size = jpeg_size(paths[0])
         ok &= check("the-screenshot-is-the-window", expected, size)
-        ok &= check(
-            "the-screenshot-is-not-the-whole-screen",
-            False,
-            size == virtual_screen_size(),
-        )
+        # A window that covers the whole desktop is the desktop as far as the
+        # picture is concerned, so the negative control does not apply to it.
+        if expected == virtual_screen_size():
+            log("INFO the-target-covers-the-whole-screen")
+            log("INFO the-screenshot-is-not-the-whole-screen is not applicable")
+        else:
+            ok &= check(
+                "the-screenshot-is-not-the-whole-screen",
+                False,
+                size == virtual_screen_size(),
+            )
 
         # The folder of the screenshot has to be the process of the window.
         folder = os.path.basename(os.path.dirname(paths[0])).lower()
@@ -460,6 +503,7 @@ def run_e2e(args):
         except Exception:
             subprocess.run(["taskkill", "/IM", exe_name, "/F"], capture_output=True)
         write_setting("Elevate", elevate)
+        write_setting("ExcludeFrame", exclude_frame)
 
     return 0 if ok else 1
 

@@ -78,7 +78,7 @@ pub fn capture_rect(left: i32, top: i32, width: i32, height: i32) -> Result<Capt
         bail!("the area to capture has no size ({width}x{height})");
     }
 
-    let surface = DibSurface::new(width, height)?;
+    let surface = DibSurface::new_unzeroed(width, height)?;
 
     let screen = unsafe { GetDC(None) };
     if screen.is_invalid() {

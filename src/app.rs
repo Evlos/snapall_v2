@@ -242,15 +242,15 @@ fn save_capture(capture: &crate::capture::CapturedScreen, process_name: &str) {
     }
 }
 
-/// Opens the settings dialog.
+/// Opens the settings window.
 ///
-/// The dialog runs on its own thread and hands the result over a channel, so
-/// that the GPUI thread is never blocked while it is open.
+/// The window is a GPUI view and hands the result over a channel when it is
+/// closed, so the app shell can re-register the hotkeys.
 fn open_settings(cx: &mut App) {
-    let receiver = crate::ui::settings::open();
+    let receiver = crate::ui::settings::open(cx);
 
     cx.spawn(async move |cx| {
-        // The user may cancel the dialog, then there is nothing to do.
+        // The user may cancel the window, then there is nothing to do.
         let Ok(Some(settings)) = receiver.recv().await else {
             return;
         };

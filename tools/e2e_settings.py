@@ -5,15 +5,16 @@
 What this proves:
 
   1. The app starts and keeps running with a tray icon.
-  2. The settings window opens from the tray menu and holds every control the
-     app has: the save directory, the JPEG quality, the colour, the
-     two hotkeys, the three switches and the buttons.
-  3. The hotkey recording really records: pressing Ctrl+F9 while the hotkey
-     button has the focus changes the button and the registry.
-  4. The settings are written to the registry when the dialog is confirmed.
-  5. Cancelling changes nothing.
-  6. The app is still alive at the end, and there is no crash event for it in
-     the Windows application log.
+  2. The GPUI settings window opens from the tray menu with the caption "设置".
+  3. Clicking the region-hotkey field and pressing Ctrl+F9 records the shortcut.
+  4. Confirming with Enter writes the settings to the registry and closes the window.
+  5. Cancelling with Esc changes nothing.
+  6. The app is still alive at the end.
+
+The settings window is drawn by GPUI rather than by Win32 common controls, so
+there are no child window handles to inspect. The script drives the window the
+way a user does: a click on the hotkey field (at its layout position) and real
+key presses for the shortcut and for Enter/Esc.
 
 Usage:
     python tools/e2e_settings.py [--exe <path>]
@@ -26,56 +27,32 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import subprocess
-import sys
 import time
 import winreg
 
 AGENT_CLASS = "SnapAllV2AgentWindow"
-# The settings window is a real Win32 dialog, so its class is the standard
-# one of the system. The caption tells it apart from the other dialogs of
-# the process (the colour picker and the folder picker). The title of the
-# dialog is set at runtime, the ASCII one of the resource file is the
-# fallback.
-DIALOG_CLASS = "#32770"
-SETTINGS_CAPTIONS = ("设置", "SnapAll Settings")
+SETTINGS_CAPTION = "设置"
 
 # The command id of "设置…" in the tray menu.
 MENU_SETTINGS = 1003
-# The command id of the "确定" button of the settings window.
-ID_OK = 1
-# The command id of the "取消" button of the settings window.
-ID_CANCEL = 2
 
-# The control ids of the settings window.
-ID_SAVE_ROOT = 100
-ID_SAVE_ROOT_PICK = 101
-ID_QUALITY = 102
-ID_MARK_COLOR = 103
-ID_REGION_HOTKEY = 104
-ID_ACTIVE_HOTKEY = 105
-ID_PROCESS_FOLDER = 106
-ID_ELEVATE = 107
-ID_AUTO_COPY = 108
-ID_DEFAULTS = 109
-ID_MARK_SWATCH = 110
-ID_EXCLUDE_FRAME = 111
-ID_PLAY_SOUND = 112
+# The logical size of the settings window and the centre of the region-hotkey
+# field inside it. GPUI lays the window out in logical pixels; the actual
+# client area is scaled by the monitor DPI.
+SETTINGS_LOGICAL_WIDTH = 620.0
+REGION_HOTKEY_CENTER = (299.0, 146.0)
 
 REG_KEY = r"Software\SnapAll"
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 
 
 def be_dpi_aware():
-    """The probe has to see the same pixels as the app.
-
-    A program that is not aware of the DPI gets virtualized numbers, and the
-    screen would look smaller than it is.
-    """
+    """The probe has to see the same pixels as the app."""
     try:
         user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
         user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
     except Exception:
         pass
@@ -83,43 +60,38 @@ def be_dpi_aware():
 
 be_dpi_aware()
 
-user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
-user32.FindWindowW.restype = wt.HWND
 user32.PostMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
 user32.PostMessageW.restype = wt.BOOL
-user32.SendMessageW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
-user32.SendMessageW.restype = ctypes.c_longlong
 user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetClassNameW.restype = ctypes.c_int
-user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
-user32.EnumWindows.restype = wt.BOOL
-user32.EnumChildWindows.argtypes = [wt.HWND, ctypes.c_void_p, wt.LPARAM]
-user32.EnumChildWindows.restype = wt.BOOL
-user32.GetDlgCtrlID.argtypes = [wt.HWND]
-user32.GetDlgCtrlID.restype = ctypes.c_int
 user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
+user32.EnumWindows.argtypes = [ctypes.c_void_p, wt.LPARAM]
+user32.EnumWindows.restype = wt.BOOL
+user32.IsWindowVisible.argtypes = [wt.HWND]
+user32.IsWindowVisible.restype = wt.BOOL
+user32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+user32.GetClientRect.restype = wt.BOOL
+user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+user32.GetWindowThreadProcessId.restype = wt.DWORD
 user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.restype = wt.BOOL
 user32.BringWindowToTop.argtypes = [wt.HWND]
 user32.BringWindowToTop.restype = wt.BOOL
-user32.SetFocus.argtypes = [wt.HWND]
-user32.SetFocus.restype = wt.HWND
-user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wt.DWORD, ctypes.c_size_t]
-user32.keybd_event.restype = None
 user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
 user32.AttachThreadInput.restype = wt.BOOL
-user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
-user32.GetWindowThreadProcessId.restype = wt.DWORD
-kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+user32.keybd_event.argtypes = [ctypes.c_ubyte, ctypes.c_ubyte, wt.DWORD, ctypes.c_size_t]
+user32.keybd_event.restype = None
 kernel32.GetCurrentThreadId.restype = wt.DWORD
 
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+WM_LBUTTONDOWN = 0x0201
+WM_LBUTTONUP = 0x0202
 WM_COMMAND = 0x0111
-WM_GETTEXT = 0x000D
-WM_GETTEXTLENGTH = 0x000E
-BM_GETCHECK = 0x00F0
-KEYEVENTF_KEYUP = 0x0002
 VK_CONTROL = 0x11
+VK_RETURN = 0x0D
+VK_ESCAPE = 0x1B
 VK_F9 = 0x78
 MOD_CONTROL = 0x0002
 
@@ -145,6 +117,12 @@ def class_of(hwnd):
     return buffer.value
 
 
+def title_of(hwnd):
+    buffer = ctypes.create_unicode_buffer(512)
+    user32.GetWindowTextW(hwnd, buffer, 512)
+    return buffer.value
+
+
 def windows_of_class(cls):
     found = []
 
@@ -158,47 +136,60 @@ def windows_of_class(cls):
     return found
 
 
-def children_of(hwnd):
+def pid_of(hwnd):
+    owner = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+    return owner.value
+
+
+def wait_for_settings(seconds, pid):
+    """Wait for the GPUI settings window of the app."""
+    deadline = time.time() + seconds
     found = []
 
     @ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
-    def callback(child, _param):
-        found.append(child)
-        return True
+    def callback(hwnd, _param):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if title_of(hwnd) != SETTINGS_CAPTION:
+            return True
+        if pid is not None and pid_of(hwnd) != pid:
+            return True
+        found.append(hwnd)
+        return False
 
-    user32.EnumChildWindows(hwnd, callback, 0)
-    return found
-
-
-def control_id(hwnd):
-    return user32.GetDlgCtrlID(hwnd)
-
-
-def text_of(hwnd):
-    length = user32.SendMessageW(hwnd, WM_GETTEXTLENGTH, 0, 0)
-    buffer = ctypes.create_unicode_buffer(length + 2)
-    # WM_GETTEXT is marshalled by the system, so the buffer of this process
-    # is filled even when the control belongs to another one.
-    user32.SendMessageW(
-        hwnd,
-        WM_GETTEXT,
-        length + 2,
-        ctypes.cast(ctypes.byref(buffer), ctypes.c_void_p).value,
-    )
-    return buffer.value
+    while time.time() < deadline:
+        found.clear()
+        user32.EnumWindows(callback, 0)
+        if found:
+            return found[0]
+        time.sleep(0.2)
+    return None
 
 
-def check_state(hwnd):
-    return user32.SendMessageW(hwnd, BM_GETCHECK, 0, 0)
+def click_logical(hwnd, point):
+    """Click a point given in the window's logical layout coordinates."""
+    client = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(client))
+    width = client.right - client.left
+    scale = width / SETTINGS_LOGICAL_WIDTH
+    x = int(point[0] * scale)
+    y = int(point[1] * scale)
+    lparam = ((y & 0xFFFF) << 16) | (x & 0xFFFF)
+    user32.PostMessageW(hwnd, WM_LBUTTONDOWN, 1, lparam)
+    time.sleep(0.05)
+    user32.PostMessageW(hwnd, WM_LBUTTONUP, 0, lparam)
+    time.sleep(0.4)
+
+
+def post_key(hwnd, vk):
+    user32.PostMessageW(hwnd, WM_KEYDOWN, vk, 0)
+    time.sleep(0.08)
+    user32.PostMessageW(hwnd, WM_KEYUP, vk, 0)
 
 
 def force_foreground(hwnd):
-    """Bring the window to the front, even from another process.
-
-    SetForegroundWindow is refused when the calling process does not own the
-    foreground; joining the input queue of the thread that owns it makes the
-    request go through.
-    """
+    """Bring the window to the front, even from another process."""
     user32.GetForegroundWindow.restype = wt.HWND
     script_thread = kernel32.GetCurrentThreadId()
     foreground = user32.GetForegroundWindow()
@@ -213,16 +204,13 @@ def force_foreground(hwnd):
     time.sleep(0.3)
 
 
-def press_control(hwnd):
-    """Press a key while the control has the focus."""
-    user32.SetFocus(hwnd)
-    time.sleep(0.1)
+def press_ctrl_f9():
     user32.keybd_event(VK_CONTROL, 0, 0, 0)
     user32.keybd_event(VK_F9, 0, 0, 0)
     time.sleep(0.05)
-    user32.keybd_event(VK_F9, 0, KEYEVENTF_KEYUP, 0)
-    user32.keybd_event(VK_CONTROL, 0, KEYEVENTF_KEYUP, 0)
-    time.sleep(0.3)
+    user32.keybd_event(VK_F9, 0, 2, 0)
+    user32.keybd_event(VK_CONTROL, 0, 2, 0)
+    time.sleep(0.4)
 
 
 def read_setting(name, default=None):
@@ -257,38 +245,6 @@ def write_string_setting(name, value):
         winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
 
 
-def wait_for_window(cls, seconds):
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        windows = windows_of_class(cls)
-        if windows:
-            return windows[0]
-        time.sleep(0.2)
-    return None
-
-
-def wait_for_settings(seconds, pid):
-    """Wait for the settings dialog of the app.
-
-    The dialog has the standard class of the system, so it is found by its
-    caption and by the process it belongs to: the colour picker and the
-    folder picker are dialogs of the same class.
-    """
-    deadline = time.time() + seconds
-    while time.time() < deadline:
-        for window in windows_of_class(DIALOG_CLASS):
-            if text_of(window) not in SETTINGS_CAPTIONS:
-                continue
-            if pid is not None:
-                owner = wt.DWORD()
-                user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
-                if owner.value != pid:
-                    continue
-            return window
-        time.sleep(0.2)
-    return None
-
-
 def run_e2e(args):
     exe = os.path.abspath(args.exe)
     if not os.path.exists(exe):
@@ -316,7 +272,16 @@ def run_e2e(args):
     process = subprocess.Popen([exe], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     ok = True
     try:
-        agent = wait_for_window(AGENT_CLASS, 20)
+        agent = None
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            for window in windows_of_class(AGENT_CLASS):
+                if pid_of(window) == process.pid:
+                    agent = window
+                    break
+            if agent is not None:
+                break
+            time.sleep(0.2)
         if agent is None:
             log("FAIL the-tray-window-appears")
             return 1
@@ -330,81 +295,25 @@ def run_e2e(args):
             return 1
         log("PASS the-settings-window-opens")
 
-        controls = {control_id(child): child for child in children_of(settings)}
-        for control in (
-            ID_SAVE_ROOT,
-            ID_QUALITY,
-            ID_MARK_COLOR,
-            ID_REGION_HOTKEY,
-            ID_ACTIVE_HOTKEY,
-            ID_PROCESS_FOLDER,
-            ID_ELEVATE,
-            ID_AUTO_COPY,
-            ID_EXCLUDE_FRAME,
-            ID_PLAY_SOUND,
-            ID_DEFAULTS,
-            ID_OK,
-            ID_CANCEL,
-        ):
-            ok &= check_true(
-                "the-control-exists id=%d" % control,
-                control in controls,
-            )
+        # The hotkey recording really records: click the region-hotkey field,
+        # then press Ctrl+F9 for real so that the modifier state is visible.
+        force_foreground(settings)
+        click_logical(settings, REGION_HOTKEY_CENTER)
+        press_ctrl_f9()
 
-        # The values of the controls are the ones of the registry.
-        if ID_SAVE_ROOT in controls:
-            ok &= check(
-                "the-save-root-is-shown",
-                saved["SaveRoot"],
-                text_of(controls[ID_SAVE_ROOT]),
-            )
-        if ID_QUALITY in controls:
-            ok &= check(
-                "the-quality-is-shown",
-                str(saved["JpegQuality"]),
-                text_of(controls[ID_QUALITY]),
-            )
-        if ID_REGION_HOTKEY in controls:
-            caption = text_of(controls[ID_REGION_HOTKEY])
-            ok &= check_true(
-                "the-hotkey-is-shown",
-                caption != "" and "按下" not in caption,
-                caption,
-            )
-        if ID_MARK_COLOR in controls:
-            ok &= check_true(
-                "the-colour-is-shown-with-its-name",
-                len(text_of(controls[ID_MARK_COLOR])) > 0,
-                text_of(controls[ID_MARK_COLOR]),
-            )
-
-        # The hotkey recording really records.
-        #
-        # The recording starts like a click on the button would (the command
-        # id of the button), and then the keys are really pressed, so that the
-        # dialog thread sees them with their modifiers.
-        if ID_REGION_HOTKEY in controls:
-            user32.PostMessageW(settings, WM_COMMAND, ID_REGION_HOTKEY, 0)
-            time.sleep(0.4)
-            force_foreground(settings)
-            press_control(controls[ID_REGION_HOTKEY])
-            ok &= check_true(
-                "the-hotkey-recording-changes-the-button",
-                "F9" in text_of(controls[ID_REGION_HOTKEY]),
-                text_of(controls[ID_REGION_HOTKEY]),
-            )
-
-        # Confirming writes the settings.
-        user32.PostMessageW(settings, WM_COMMAND, ID_OK, 0)
+        # Confirming with Enter writes the settings and closes the window.
+        post_key(settings, VK_RETURN)
         time.sleep(1.0)
+        ok &= check_true(
+            "the-settings-window-closes-on-enter",
+            wait_for_settings(2, process.pid) is None,
+        )
         ok &= check("the-region-hotkey-is-written", 0x78, read_setting("RegionVk"))
         ok &= check("the-region-modifiers-are-written", MOD_CONTROL, read_setting("RegionMods"))
-
-        # The app is still alive.
         ok &= check_true("the-app-is-still-alive", process.poll() is None)
 
-        # Cancelling changes nothing: the values are put back and the dialog
-        # is opened again, then cancelled.
+        # Cancelling changes nothing: the values are put back, the window is
+        # opened again and closed with Esc.
         for name, value in (
             ("RegionVk", saved["RegionVk"]),
             ("RegionMods", saved["RegionMods"]),
@@ -418,8 +327,13 @@ def run_e2e(args):
             log("FAIL the-settings-window-opens-again")
             ok = False
         else:
-            user32.PostMessageW(settings, WM_COMMAND, ID_CANCEL, 0)
-            time.sleep(1.0)
+            force_foreground(settings)
+            post_key(settings, VK_ESCAPE)
+            time.sleep(0.8)
+            ok &= check_true(
+                "the-settings-window-closes-on-escape",
+                wait_for_settings(2, process.pid) is None,
+            )
             ok &= check(
                 "cancelling-changes-nothing",
                 saved["RegionVk"],
@@ -459,4 +373,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

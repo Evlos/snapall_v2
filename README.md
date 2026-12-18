@@ -171,28 +171,22 @@ cargo build --release
 
 ## ⚙️ 设置
 
-托盘右键 →「设置…」。窗口是一个**真正的 Win32 对话框**（`DIALOGEX` 模板 +
-`CreateDialogParam`）：标题栏、边框、系统菜单都是系统画的，控件是 themed 的
-（`Common Controls v6`），布局按 DLU 写，随显示器 DPI 自动缩放，
-`Tab` / `Enter` / `Esc` 由系统对话框管理器处理。
+托盘右键 →「设置…」。窗口和里面的控件全部由 **GPUI** 绘制，不再调用
+Win32 对话框或 Common Controls；外观按 Windows 设置面板的风格重做：
+浅灰底、白色输入框、蓝边默认按钮、经典复选框和 48 色配色板。
+窗口可以用 `Tab` 在输入框间切换，`Enter` 确认，`Esc` 取消。
 
 - 两个快捷键（点击按钮后直接按组合键，`Esc` 取消录制）
-- 标注颜色（色块 + 颜色中文名，浅色也读得出来）
-- 默认保存目录（`IFileDialog` 文件夹选择）
+- 标注颜色（色块 + 颜色中文名，浅色也读得出来；内置 GPUI 配色板和
+  十六进制颜色值输入）
+- 默认保存目录（内置 GPUI 文件夹浏览器，可切换盘符和逐级浏览）
 - JPEG 质量（1–100）
 - 五个开关：按进程名分文件夹 / 以管理员身份启动 / 保存后同时复制到剪贴板 /
   **截图不含标题栏和边框**（默认打开）/ **截图后播放声音**（默认关闭）
 - 「恢复默认」按钮
 
-> 模板在 `resources/windows/snapall.rc`。控件 id 与 `src/ui/settings.rs`
-> 里的常量一一对应，中文标题在运行时用 `SetDlgItemTextW` 写 ——
-> 这样 `.rc` 文件里一个中文字符都没有，绕开了资源编译器的编码问题。
-> 快捷键的按键由 `SetWindowSubclass`（comctl32）在按钮上捕获。
-
-控件按内容排，不留多余空白：按钮高 11 DLU（9pt 字体一行文字的最小高度），
-行距 15 DLU，普通按钮的宽度只够自己的标题。两个快捷键按钮是例外 ——
-它们是输入框，要容得下 `Ctrl+Shift+Alt+F12` 这样的组合键。
-标注颜色的按钮按最长标题（自定义颜色时是 `选择颜色...（#B2A1C3）`）留宽度。
+裁剪窗的标注颜色按钮也打开同一个 GPUI 颜色选择器。资源文件里只保留图标
+和版本信息，不再有 `DIALOGEX` 模板。
 
 配置写在注册表 `HKCU\Software\SnapAll`，改动即时生效：
 
@@ -279,7 +273,7 @@ snapall_v2
 ├─ build.ps1                    发布构建
 ├─ build.rs                     嵌入图标与 VERSIONINFO
 ├─ .github/workflows/build.yml   CI：编译、产物、打标签发布
-├─ resources/windows            图标、版本资源、设置对话框模板（DIALOGEX）
+├─ resources/windows            图标、版本资源
 ├─ src
 │  ├─ main.rs                   入口：先看命令行自检，再进应用
 │  ├─ app.rs                    应用外壳：提权交接、单实例、托盘命令、捕获入口
@@ -291,7 +285,7 @@ snapall_v2
 │  ├─ save.rs                   JPEG 存盘、命名、目录
 │  ├─ capture                    屏幕、窗口、GPU 窗口的捕获
 │  ├─ pick                       窗口与元素的识别（后台线程）
-│  ├─ ui                         裁剪窗（GPUI）、悬浮窗、设置对话框（Win32 DIALOGEX）
+│  ├─ ui                         裁剪窗、设置窗、颜色选择器（GPUI）、悬浮窗
 │  └─ win                        托盘、热键、剪贴板、注册表、控制台兜底、特效、取窗规则
 └─ tools                        端到端取证脚本
 ```

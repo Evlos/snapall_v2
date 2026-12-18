@@ -69,37 +69,71 @@ pub fn capture_window(hwnd: isize, exclude_frame: bool) -> Result<CapturedScreen
         bail!("the window has an empty rectangle (minimised or zero-sized)");
     }
 
-    // The pixels of the screen where the window is: the yardstick for the
-    // other two paths.
-    let screen = screen_pixels(target);
-
-    // The first path that has something to show wins.
+    // The first path that has something to show wins. The later paths are
+    // only tried when the earlier one fails or produces a flat picture; the
+    // compositor path takes long enough to be noticed as a hitch, and the
+    // screen capture is a full-surface BitBlt.
     let mut fallback: Option<CapturedScreen> = None;
-    let candidates = [
-        draw_own_content(handle, window, client, target, exclude_frame),
-        compositor_copy(hwnd, frame, target),
-    ];
-    for candidate in candidates.into_iter().flatten() {
-        if !is_blank(&candidate.image, screen.as_ref()) {
-            return Ok(candidate);
+    let mut screen: Option<CapturedScreen> = None;
+    let mut screen_captured = false;
+
+    if let Some(own) = draw_own_content(handle, window, client, target, exclude_frame) {
+        if has_content(&own.image, target, &mut screen, &mut screen_captured) {
+            return Ok(own);
         }
         // A blank picture is kept as a last resort: the window really can be
         // one single colour, and then the screen shows the same.
-        fallback.get_or_insert(candidate);
+        fallback = Some(own);
+    }
+
+    if let Some(compositor) = compositor_copy(hwnd, frame, target) {
+        if has_content(
+            &compositor.image,
+            target,
+            &mut screen,
+            &mut screen_captured,
+        ) {
+            return Ok(compositor);
+        }
+        fallback.get_or_insert(compositor);
     }
 
     // The screen itself, when the window is on it.
+    if !screen_captured {
+        screen = screen_pixels(target);
+    }
     if let Some(screen) = screen {
-        if !is_blank(&screen.image, Some(&screen)) {
-            return Ok(screen);
-        }
-        fallback.get_or_insert(screen);
+        return Ok(screen);
     }
 
     match fallback {
         Some(capture) => Ok(capture),
         None => bail!("the window could not be captured: every method returned an empty picture"),
     }
+}
+
+/// Whether a candidate picture has something to show.
+///
+/// A flat picture is only trusted when the screen where the window is shows
+/// the same flat colour: the compositor and `PrintWindow` hand out a flat
+/// surface for a window that has not drawn anything. The screen capture is
+/// made lazily, only when a candidate actually turns out to be flat.
+fn has_content(
+    image: &BgraImage,
+    target: RECT,
+    screen: &mut Option<CapturedScreen>,
+    screen_captured: &mut bool,
+) -> bool {
+    if !image.is_flat() {
+        return true;
+    }
+    if !*screen_captured {
+        *screen = screen_pixels(target);
+        *screen_captured = true;
+    }
+    screen
+        .as_ref()
+        .is_some_and(|screen| screen.image.is_flat())
 }
 
 /// The window draws itself into our bitmap.
@@ -225,22 +259,6 @@ fn screen_pixels(target: RECT) -> Option<CapturedScreen> {
             eprintln!("[snapall] warning: the screen could not be captured: {error}");
             None
         }
-    }
-}
-
-/// Whether the picture is empty.
-///
-/// A picture of one single colour carries no information: the compositor
-/// hands out an empty surface for a window that has not presented anything
-/// yet. The screen decides: when the screen shows the same one single
-/// colour, the window really is that colour.
-fn is_blank(image: &BgraImage, screen: Option<&CapturedScreen>) -> bool {
-    if !image.is_flat() {
-        return false;
-    }
-    match screen {
-        Some(screen) => !screen.image.is_flat(),
-        None => true,
     }
 }
 

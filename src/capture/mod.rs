@@ -41,6 +41,18 @@ impl DibSurface {
     /// Creates a `width` x `height` 32-bpp BI_RGB DIB. A negative `biHeight`
     /// makes the rows top-down, which is the layout `BgraImage` expects.
     pub(crate) fn new(width: i32, height: i32) -> Result<Self> {
+        Self::create(width, height, true)
+    }
+
+    /// Creates a DIB without zeroing it first.
+    ///
+    /// The caller has to fill every pixel (with a full-surface `BitBlt`, for
+    /// example) before calling [`DibSurface::to_image`].
+    pub(crate) fn new_unzeroed(width: i32, height: i32) -> Result<Self> {
+        Self::create(width, height, false)
+    }
+
+    fn create(width: i32, height: i32, zero: bool) -> Result<Self> {
         if width <= 0 || height <= 0 {
             bail!("invalid DIB size {width}x{height}");
         }
@@ -87,8 +99,10 @@ impl DibSurface {
         }
 
         // GDI leaves the DIB contents undefined; zero it so that regions we
-        // never blit into are black instead of random memory.
-        if !bits.is_null() {
+        // never blit into are black instead of random memory. Full-surface
+        // screen captures skip this write because the BitBlt fills every
+        // pixel before the surface is read back.
+        if zero && !bits.is_null() {
             let len = (width as usize) * (height as usize) * 4;
             // SAFETY: the DIB owns `width * height * 4` bytes.
             unsafe { std::ptr::write_bytes(bits.cast::<u8>(), 0, len) };

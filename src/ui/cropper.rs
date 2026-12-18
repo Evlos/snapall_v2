@@ -784,13 +784,20 @@ pub(crate) fn resolve_target(suggestion: &Suggestion, click: (i32, i32)) -> Opti
 
 /// The cropper's state.
 pub struct Cropper {
-    /// The captured screen, in device pixels.
-    capture: Arc<CapturedScreen>,
+    /// Left edge of the capture in virtual-screen device pixels.
+    origin_x: i32,
+    /// Top edge of the capture in virtual-screen device pixels.
+    origin_y: i32,
+    /// The width of the capture in device pixels.
+    capture_width: i32,
+    /// The height of the capture in device pixels.
+    capture_height: i32,
     /// The name of the process that had the focus when the capture was taken.
     process_name: String,
     /// The current settings.
     settings: Settings,
-    /// The capture as a GPU texture, uploaded once.
+    /// The capture as a GPU texture, uploaded once. The texture is also the
+    /// only full-screen copy of the pixels: saving crops straight from it.
     texture: Arc<gpui::RenderImage>,
     /// The current selection, in capture-local device pixels.
     region: Option<CropRegion>,
@@ -808,8 +815,6 @@ pub struct Cropper {
     hover: Option<ToolButton>,
     /// The keyboard focus, needed for the keyboard shortcuts.
     focus: FocusHandle,
-    /// The colour the user picked in the colour dialog, once it is there.
-    color_pick: Option<std::sync::mpsc::Receiver<Option<u32>>>,
     /// The number of frames rendered so far; the window is positioned on the
     /// first one.
     frame: u32,
@@ -921,14 +926,27 @@ fn open_inner(
     example: Option<(CropRegion, Vec<Mark>)>,
 ) {
     let settings = Settings::load();
+    let CapturedScreen {
+        image,
+        origin_x,
+        origin_y,
+    } = capture;
+    let capture_width = image.width as i32;
+    let capture_height = image.height as i32;
+    // The texture owns the pixels from here on: no second copy of the whole
+    // screen is made just to upload it.
+    let gpu_image = image::RgbaImage::from_raw(image.width, image.height, image.data)
+        .expect("the capture has the right size");
     let texture = Arc::new(gpui::RenderImage::new(smallvec::SmallVec::from_elem(
-        image::Frame::new(to_gpu_image(&capture.image)),
+        image::Frame::new(gpu_image),
         1,
     )));
 
-
     let mut cropper = Cropper {
-        capture: Arc::new(capture),
+        origin_x,
+        origin_y,
+        capture_width,
+        capture_height,
         process_name,
         settings,
         texture,
@@ -951,7 +969,6 @@ fn open_inner(
         },
         hover: None,
         focus: cx.focus_handle(),
-        color_pick: None,
         frame: 0,
         ready: false,
         hint: None,
@@ -1020,23 +1037,10 @@ fn open_inner(
     .detach_and_log_err(cx);
 }
 
-/// Converts the capture to the image the `image` crate expects.
-///
-/// The capture is stored BGRA, and GPUI's atlas uploads polychrome images as
-/// `DXGI_FORMAT_B8G8R8A8_UNORM`, so the byte order stays as it is.
-fn to_gpu_image(image: &BgraImage) -> image::RgbaImage {
-    // `RgbaImage::from_raw` does not validate the channel order.
-    image::RgbaImage::from_raw(image.width, image.height, image.data.clone())
-        .expect("the capture has the right size")
-}
-
 impl Cropper {
     /// The size of the captured screen, in device pixels.
     fn capture_size(&self) -> (i32, i32) {
-        (
-            self.capture.image.width as i32,
-            self.capture.image.height as i32,
-        )
+        (self.capture_width, self.capture_height)
     }
 
     /// How many device pixels one logical pixel covers.
@@ -1192,17 +1196,27 @@ impl Cropper {
     /// Renders the selection with the annotations on top.
     fn render_selection(&self) -> Result<BgraImage> {
         let region = self.effective_region();
-        crate::pipeline::render_region(&self.capture, region.to_rect(), &self.marks)
+        let bytes = self
+            .texture
+            .as_bytes(0)
+            .ok_or_else(|| anyhow::anyhow!("the capture texture has no pixels"))?;
+        crate::pipeline::render_region_in(
+            bytes,
+            self.capture_width as u32,
+            self.capture_height as u32,
+            region.to_rect(),
+            &self.marks,
+        )
     }
 
     /// The selection in screen coordinates, for the save effects.
     fn selection_screen_rect(&self) -> RECT {
         let region = self.effective_region();
         RECT {
-            left: self.capture.origin_x + region.left,
-            top: self.capture.origin_y + region.top,
-            right: self.capture.origin_x + region.right,
-            bottom: self.capture.origin_y + region.bottom,
+            left: self.origin_x + region.left,
+            top: self.origin_y + region.top,
+            right: self.origin_x + region.right,
+            bottom: self.origin_y + region.bottom,
         }
     }
 
@@ -1285,7 +1299,12 @@ impl Cropper {
     }
 
     /// Handles a mouse press.
-    fn on_mouse_down(&mut self, position: Point<Pixels>, window: &mut Window) {
+    fn on_mouse_down(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.ready {
             return;
         }
@@ -1308,7 +1327,7 @@ impl Cropper {
         }
 
         if let Some(button) = self.hit_button(point) {
-            self.activate(button, window);
+            self.activate(button, window, cx);
             return;
         }
 
@@ -1493,25 +1512,33 @@ impl Cropper {
     }
 
     /// Runs the action of a toolbar button.
-    fn activate(&mut self, button: ToolButton, window: &mut Window) {
+    fn activate(&mut self, button: ToolButton, window: &mut Window, cx: &mut Context<Self>) {
         match button {
             ToolButton::Color => {
-                // The colour picker blocks until it is closed, so it runs on
-                // its own thread and hands the result back over a channel.
-                if self.color_pick.is_none() {
-                    let (sender, receiver) = std::sync::mpsc::channel();
-                    self.color_pick = Some(receiver);
-                    let current = self.settings.mark_color;
-                    // The picker belongs to the cropper, so that it opens in
-                    // front of it instead of behind it.
-                    let owner = window_handle(window);
-                    std::thread::spawn(move || {
-                        let owner = owner
-                            .map(|hwnd| HWND(hwnd as *mut core::ffi::c_void))
-                            .unwrap_or(HWND(std::ptr::null_mut()));
-                        let _ = sender.send(crate::ui::settings::pick_color(owner, current));
-                    });
-                }
+                let current = self.settings.mark_color;
+                let weak = cx.weak_entity();
+                crate::ui::color_picker::open(cx, current, move |app, picked| {
+                    let Some(color) = picked else {
+                        return;
+                    };
+                    weak.update(app, |this, cx| {
+                        this.settings.mark_color = color;
+                        // The annotations that are already on the screen
+                        // change with it, so that the colour on the screen is
+                        // always the colour the next annotation gets.
+                        for mark in &mut this.marks {
+                            mark.color = color;
+                        }
+                        this.push_history();
+                        if let Err(error) = this.settings.save() {
+                            eprintln!(
+                                "[snapall] warning: the settings could not be saved: {error}"
+                            );
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+                });
             }
             ToolButton::Arrow => self.tool = Tool::Arrow,
             ToolButton::Rect => self.tool = Tool::Rect,
@@ -1586,19 +1613,16 @@ impl Cropper {
 
     /// The point in screen coordinates.
     fn screen_point(&self, point: (i32, i32)) -> (i32, i32) {
-        (
-            point.0 + self.capture.origin_x,
-            point.1 + self.capture.origin_y,
-        )
+        (point.0 + self.origin_x, point.1 + self.origin_y)
     }
 
     /// The rectangle in capture-local coordinates.
     fn to_capture_rect(&self, rect: RECT) -> CropRegion {
         CropRegion {
-            left: rect.left - self.capture.origin_x,
-            top: rect.top - self.capture.origin_y,
-            right: rect.right - self.capture.origin_x,
-            bottom: rect.bottom - self.capture.origin_y,
+            left: rect.left - self.origin_x,
+            top: rect.top - self.origin_y,
+            right: rect.right - self.origin_x,
+            bottom: rect.bottom - self.origin_y,
         }
     }
 
@@ -1814,26 +1838,6 @@ impl Render for Cropper {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.frame += 1;
 
-        // Take the colour the picker returned, if it has returned already.
-        if let Some(receiver) = &self.color_pick {
-            if let Ok(picked) = receiver.try_recv() {
-                self.color_pick = None;
-                if let Some(color) = picked {
-                    self.settings.mark_color = color;
-                    // The annotations that are already on the screen change
-                    // with it, so that the colour on the screen is always the
-                    // colour the next annotation gets.
-                    for mark in &mut self.marks {
-                        mark.color = color;
-                    }
-                    self.push_history();
-                    if let Err(error) = self.settings.save() {
-                        eprintln!("[snapall] warning: the settings could not be saved: {error}");
-                    }
-                }
-            }
-        }
-
         if self.frame == 1 {
             self.position_window(window);
             self.focus.focus(window, cx);
@@ -1912,7 +1916,7 @@ impl Render for Cropper {
                 let entity = entity.clone();
                 move |event, window, cx| {
                     entity.update(cx, |this, cx| {
-                        this.on_mouse_down(event.position, window);
+                        this.on_mouse_down(event.position, window, cx);
                         cx.notify();
                     });
                 }

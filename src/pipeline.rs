@@ -13,7 +13,7 @@ use crate::save::{save_dir_for, save_jpeg, timestamp_name};
 use crate::win::clipboard::copy_bgra_to_clipboard;
 use crate::win::effects::{play_shutter_sound, show_save_thumbnail};
 use crate::win::registry::Settings;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::path::PathBuf;
 use windows::Win32::Foundation::RECT;
 
@@ -21,8 +21,30 @@ use windows::Win32::Foundation::RECT;
 ///
 /// Both the region and the marks are in capture-local device pixels, so the
 /// result is exactly the pixels the user saw on screen.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn render_region(
     capture: &CapturedScreen,
+    region: RECT,
+    marks: &[Mark],
+) -> Result<BgraImage> {
+    render_region_in(
+        &capture.image.data,
+        capture.image.width,
+        capture.image.height,
+        region,
+        marks,
+    )
+}
+
+/// Renders `region` of a raw top-down BGRA image and draws the `marks`.
+///
+/// The cropper keeps the full-screen pixels inside its GPUI texture, so it
+/// renders the selection straight from the texture bytes instead of holding
+/// a second copy of the whole screen.
+pub fn render_region_in(
+    bytes: &[u8],
+    image_width: u32,
+    image_height: u32,
     region: RECT,
     marks: &[Mark],
 ) -> Result<BgraImage> {
@@ -32,10 +54,28 @@ pub fn render_region(
         anyhow::bail!("the region to render is empty");
     }
 
-    let mut image = capture
-        .image
-        .crop(region.left, region.top, width as u32, height as u32)
-        .context("the region to render lies outside the capture")?;
+    let expected = image_width as usize * image_height as usize * 4;
+    if bytes.len() < expected {
+        anyhow::bail!("the capture buffer is smaller than its dimensions");
+    }
+
+    let x0 = region.left.max(0) as u32;
+    let y0 = region.top.max(0) as u32;
+    let x1 = (region.left.max(0) as u64 + width as u64).min(image_width as u64) as u32;
+    let y1 = (region.top.max(0) as u64 + height as u64).min(image_height as u64) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        anyhow::bail!("the region to render lies outside the capture");
+    }
+
+    let clipped_width = x1 - x0;
+    let clipped_height = y1 - y0;
+    let mut image = BgraImage::new(clipped_width, clipped_height);
+    for row in 0..clipped_height {
+        let src_start = ((y0 + row) as usize * image_width as usize + x0 as usize) * 4;
+        let dst_start = row as usize * clipped_width as usize * 4;
+        image.data[dst_start..dst_start + clipped_width as usize * 4]
+            .copy_from_slice(&bytes[src_start..src_start + clipped_width as usize * 4]);
+    }
 
     // The marks are stored in capture coordinates; move them into the region.
     let shifted: Vec<Mark> = marks

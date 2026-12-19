@@ -19,6 +19,14 @@ use gpui::{
     TaskExt, Window, WindowBounds, WindowOptions,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::Duration;
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, KBDLLHOOKSTRUCT, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, WH_KEYBOARD_LL,
+    WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+};
 
 const WINDOW_BG: u32 = 0xF3F3F3;
 const TEXT: u32 = 0x1F1F1F;
@@ -159,9 +167,21 @@ struct SettingsView {
     exclude_frame: bool,
     play_sound: bool,
     recording: Option<HotkeyTarget>,
+    /// Whether the global hotkeys were suspended for recording.
+    hotkeys_suspended: bool,
+    /// The low-level keyboard hook that captures Print Screen while recording.
+    print_screen_hook: Option<HHOOK>,
     overlay: Option<Overlay>,
     first_frame: bool,
     focus_color_hex: bool,
+}
+
+impl Drop for SettingsView {
+    fn drop(&mut self) {
+        // Closing the window with the titlebar button while recording must
+        // not leave the global hotkeys disabled or the hook installed.
+        self.end_recording();
+    }
 }
 
 impl SettingsView {
@@ -194,10 +214,120 @@ impl SettingsView {
             exclude_frame: settings.exclude_frame,
             play_sound: settings.play_sound,
             recording: None,
+            hotkeys_suspended: false,
+            print_screen_hook: None,
             overlay: None,
             first_frame: true,
             focus_color_hex: false,
         }
+    }
+
+    fn begin_recording(
+        &mut self,
+        target: HotkeyTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_recording = self.recording.is_some();
+        self.recording = Some(target);
+        if !was_recording {
+            self.start_print_screen_capture(cx);
+        }
+        if !self.hotkeys_suspended {
+            // The global hotkeys would take their own combinations away from
+            // the window (and fire a capture), so they are released while
+            // the user presses the new combination.
+            crate::win::agent::suspend_hotkeys();
+            self.hotkeys_suspended = true;
+        }
+        self.root_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn end_recording(&mut self) {
+        self.recording = None;
+        self.stop_print_screen_hook();
+        self.resume_hotkeys();
+    }
+
+    fn resume_hotkeys(&mut self) {
+        if self.hotkeys_suspended {
+            self.hotkeys_suspended = false;
+            crate::win::agent::resume_hotkeys();
+        }
+    }
+
+    fn stop_print_screen_hook(&mut self) {
+        if let Some(hook) = self.print_screen_hook.take() {
+            // SAFETY: the hook was installed by this thread and is removed once.
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+    }
+
+    fn start_print_screen_capture(&mut self, cx: &mut Context<Self>) {
+        if self.print_screen_hook.is_none() {
+            // SAFETY: the callback has the required ABI and only reads the
+            // keyboard state; the hook is removed in stop_print_screen_hook.
+            match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(print_screen_hook_proc), None, 0) } {
+                Ok(hook) => self.print_screen_hook = Some(hook),
+                Err(error) => {
+                    eprintln!("[snapall] warning: the Print Screen hook failed: {error}");
+                }
+            }
+        }
+
+        let mut seen_seq = PRINT_SCREEN_SEQ.load(Ordering::SeqCst);
+        let mut was_down = print_screen_down();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(10))
+                    .await;
+                let keep_watching = this.update(cx, |this, cx| {
+                    if this.recording.is_none() {
+                        return false;
+                    }
+
+                    let seq = PRINT_SCREEN_SEQ.load(Ordering::SeqCst);
+                    let captured = seq != seen_seq;
+                    if captured {
+                        seen_seq = seq;
+                    }
+                    let down = print_screen_down();
+                    let pressed = down && !was_down;
+                    was_down = down;
+
+                    if captured || pressed {
+                        let (mods, vk) = if captured {
+                            let packed = PRINT_SCREEN_CAPTURE.load(Ordering::SeqCst);
+                            ((packed >> 32) as u32, packed as u32)
+                        } else {
+                            (async_modifiers(), 0x2C)
+                        };
+                        this.record_hotkey(mods, vk, cx);
+                        return false;
+                    }
+                    true
+                });
+                match keep_watching {
+                    Ok(true) => {}
+                    _ => break,
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn record_hotkey(&mut self, mods: u32, vk: u32, cx: &mut Context<Self>) {
+        let Some(target) = self.recording else {
+            return;
+        };
+        match target {
+            HotkeyTarget::Region => self.region_hotkey = (mods, vk),
+            HotkeyTarget::Active => self.active_hotkey = (mods, vk),
+        }
+        self.end_recording();
+        cx.notify();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -205,9 +335,12 @@ impl SettingsView {
         let key = keystroke.key.as_str();
 
         // Recording a hotkey takes every key.
-        if let Some(target) = self.recording {
+        if self.recording.is_some() {
+            // Keep the key away from the system window procedure: otherwise
+            // Alt and F10 open the window menu and Enter/Escape act twice.
+            cx.stop_propagation();
             if key == "escape" {
-                self.recording = None;
+                self.end_recording();
                 cx.notify();
                 return;
             }
@@ -215,12 +348,7 @@ impl SettingsView {
                 return;
             }
             if let Some((mods, vk)) = hotkey_from_keystroke(keystroke) {
-                match target {
-                    HotkeyTarget::Region => self.region_hotkey = (mods, vk),
-                    HotkeyTarget::Active => self.active_hotkey = (mods, vk),
-                }
-                self.recording = None;
-                cx.notify();
+                self.record_hotkey(mods, vk, cx);
             }
             return;
         }
@@ -293,7 +421,7 @@ impl SettingsView {
         self.auto_copy_on_save = defaults.auto_copy_on_save;
         self.exclude_frame = defaults.exclude_frame;
         self.play_sound = defaults.play_sound;
-        self.recording = None;
+        self.end_recording();
         self.overlay = None;
         self.root_focus.focus(window, cx);
         cx.notify();
@@ -335,6 +463,7 @@ impl SettingsView {
             eprintln!("[snapall] warning: the settings could not be saved: {error}");
         }
 
+        self.end_recording();
         if let Some(sender) = self.sender.take() {
             let _ = sender.try_send(Some(settings));
         }
@@ -343,6 +472,7 @@ impl SettingsView {
 
     fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = cx;
+        self.end_recording();
         if let Some(sender) = self.sender.take() {
             let _ = sender.try_send(None);
         }
@@ -775,6 +905,11 @@ impl Render for SettingsView {
             .id("snapall-settings")
             .track_focus(&self.root_focus)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_modifiers_changed(cx.listener(|this, _event, _window, cx| {
+                if this.recording.is_some() {
+                    cx.stop_propagation();
+                }
+            }))
             .relative()
             .size_full()
             .flex()
@@ -866,9 +1001,7 @@ impl Render for SettingsView {
                         &format_hotkey(self.region_hotkey),
                         self.recording == Some(HotkeyTarget::Region),
                         cx.listener(|this, _event, window, cx| {
-                            this.recording = Some(HotkeyTarget::Region);
-                            this.root_focus.focus(window, cx);
-                            cx.notify();
+                            this.begin_recording(HotkeyTarget::Region, window, cx);
                         }),
                     )),
             )
@@ -884,9 +1017,7 @@ impl Render for SettingsView {
                         &format_hotkey(self.active_hotkey),
                         self.recording == Some(HotkeyTarget::Active),
                         cx.listener(|this, _event, window, cx| {
-                            this.recording = Some(HotkeyTarget::Active);
-                            this.root_focus.focus(window, cx);
-                            cx.notify();
+                            this.begin_recording(HotkeyTarget::Active, window, cx);
                         }),
                     )),
             )
@@ -1164,7 +1295,9 @@ fn hotkey_from_keystroke(keystroke: &Keystroke) -> Option<(u32, u32)> {
     if keystroke.modifiers.alt {
         mods |= MOD_ALT;
     }
-    if keystroke.modifiers.shift {
+    if keystroke.modifiers.shift || shift_is_down() {
+        // GPUI turns Shift+digit/OEM into the shifted symbol and clears the
+        // Shift flag again; the Win32 registration still needs the modifier.
         mods |= MOD_SHIFT;
     }
     if keystroke.modifiers.platform {
@@ -1173,6 +1306,77 @@ fn hotkey_from_keystroke(keystroke: &Keystroke) -> Option<(u32, u32)> {
 
     let vk = virtual_key(&keystroke.key, keystroke.key_char.as_deref())?;
     Some((mods, vk))
+}
+
+/// Whether a Shift key is held down right now.
+fn shift_is_down() -> bool {
+    // SAFETY: GetKeyState only reads the keyboard state.
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0 }
+}
+
+/// The latest Print Screen capture sealed by the keyboard hook.
+static PRINT_SCREEN_CAPTURE: AtomicU64 = AtomicU64::new(0);
+/// Counter bumped on every Print Screen keydown seen by the hook.
+static PRINT_SCREEN_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Whether Print Screen is physically down right now.
+fn print_screen_down() -> bool {
+    // SAFETY: GetAsyncKeyState only reads keyboard state.
+    unsafe { GetAsyncKeyState(0x2C) < 0 }
+}
+
+/// The modifiers held right now, from the asynchronous key state.
+fn async_modifiers() -> u32 {
+    let down = |vk: i32| unsafe { GetAsyncKeyState(vk) < 0 };
+    let mut mods = 0;
+    if down(0x11) {
+        mods |= MOD_CONTROL;
+    }
+    if down(0x12) {
+        mods |= MOD_ALT;
+    }
+    if down(0x10) {
+        mods |= MOD_SHIFT;
+    }
+    if down(0x5B) || down(0x5C) {
+        mods |= MOD_WIN;
+    }
+    mods
+}
+
+/// Captures Print Screen while the settings window records a shortcut.
+///
+/// A global hotkey registered by another process (or by Windows itself) takes
+/// the key before the window sees a `WM_KEYDOWN`. The low-level hook runs
+/// before that dispatch: it records the key and swallows it, so the other
+/// application does not act on it either.
+unsafe extern "system" fn print_screen_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code >= 0 {
+        // SAFETY: for HC_ACTION the system passes a KBDLLHOOKSTRUCT.
+        let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
+        if info.vkCode == 0x2C {
+            let message = wparam.0 as u32;
+            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                let mods = async_modifiers();
+                PRINT_SCREEN_CAPTURE
+                    .store(((mods as u64) << 32) | 0x2C, Ordering::SeqCst);
+                PRINT_SCREEN_SEQ.fetch_add(1, Ordering::SeqCst);
+            }
+            if message == WM_KEYDOWN
+                || message == WM_KEYUP
+                || message == WM_SYSKEYDOWN
+                || message == WM_SYSKEYUP
+            {
+                return LRESULT(1);
+            }
+        }
+    }
+    // SAFETY: forwarding the event to the next hook is always valid.
+    unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
 /// The Win32 virtual-key code of a GPUI key name.
@@ -1195,6 +1399,10 @@ fn virtual_key(key: &str, key_char: Option<&str>) -> Option<u32> {
         "right" => return Some(0x27),
         "down" => return Some(0x28),
         "printscreen" | "print" | "snapshot" => return Some(0x2C),
+        "pause" | "break" => return Some(0x13),
+        "scrolllock" | "scroll" => return Some(0x91),
+        "numlock" => return Some(0x90),
+        "menu" | "contextmenu" => return Some(0x5D),
         _ => {}
     }
     if let Some(number) = lower.strip_prefix('f') {
@@ -1205,7 +1413,9 @@ fn virtual_key(key: &str, key_char: Option<&str>) -> Option<u32> {
         }
     }
     if lower.chars().count() == 1 {
-        return single_char_vk(lower.chars().next().unwrap());
+        if let Some(vk) = single_char_vk(lower.chars().next().unwrap()) {
+            return Some(vk);
+        }
     }
     let character = key_char.and_then(|text| text.chars().next())?;
     single_char_vk(character.to_ascii_lowercase())
@@ -1219,6 +1429,16 @@ fn single_char_vk(ch: char) -> Option<u32> {
         return Some(ch as u32);
     }
     match ch {
+        '!' => Some(0x31),
+        '@' => Some(0x32),
+        '#' => Some(0x33),
+        '$' => Some(0x34),
+        '%' => Some(0x35),
+        '^' => Some(0x36),
+        '&' => Some(0x37),
+        '*' => Some(0x38),
+        '(' => Some(0x39),
+        ')' => Some(0x30),
         '-' | '_' => Some(0xBD),
         '=' | '+' => Some(0xBB),
         '[' | '{' => Some(0xDB),

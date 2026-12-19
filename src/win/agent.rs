@@ -2,7 +2,7 @@
 //! the global hotkeys, and reports user actions back to the app.
 
 use anyhow::{anyhow, Context, Result};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{mpsc as std_mpsc, Mutex};
 use std::thread::JoinHandle;
 use windows::core::PCWSTR;
@@ -42,6 +42,10 @@ const WM_RELOAD_HOTKEYS: u32 = WM_APP + 2;
 const WM_SHOW_BALLOON: u32 = WM_APP + 3;
 /// Message that asks the app to quit.
 const WM_QUIT_APP: u32 = WM_APP + 4;
+/// Message that asks the agent to release the global hotkeys.
+const WM_SUSPEND_HOTKEYS: u32 = WM_APP + 5;
+/// Message that asks the agent to register the global hotkeys again.
+const WM_RESUME_HOTKEYS: u32 = WM_APP + 6;
 /// Timer that samples the foreground window.
 const TIMER_SAMPLE: usize = 1;
 /// How often the foreground window is sampled, in milliseconds.
@@ -88,6 +92,8 @@ static COMMANDS: Mutex<Option<async_channel::Sender<AppCommand>>> = Mutex::new(N
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Id of the agent thread, needed to wake its message loop.
 static AGENT_THREAD_ID: AtomicU32 = AtomicU32::new(0);
+/// Window handle of the agent, needed to deliver hotkey messages.
+static AGENT_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
 /// Handle to the running agent thread. Dropping it stops the thread.
 pub struct AgentHandle {
@@ -202,6 +208,7 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
 
     // SAFETY: the agent thread owns the message queue from here on.
     AGENT_THREAD_ID.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+    AGENT_WINDOW.store(window.0 as isize, Ordering::SeqCst);
     let _ = ready.send(Ok(window.0 as isize));
 
     let icon = load_tray_icon(instance);
@@ -247,6 +254,7 @@ fn run_agent(ready: std_mpsc::Sender<Result<isize, String>>) {
         }
     }
 
+    AGENT_WINDOW.store(0, Ordering::SeqCst);
     if tray_added {
         // SAFETY: the notification data is still valid and the icon is ours.
         let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &tray) };
@@ -300,6 +308,18 @@ unsafe extern "system" fn window_proc(
                 unregister_hotkeys(window);
                 register_hotkeys_with(window, &settings);
             }
+            LRESULT(0)
+        }
+        WM_SUSPEND_HOTKEYS => {
+            // The settings window is recording a shortcut: release the
+            // global hotkeys so the key reaches the window instead.
+            unregister_hotkeys(window);
+            LRESULT(0)
+        }
+        WM_RESUME_HOTKEYS => {
+            unregister_hotkeys(window);
+            let settings = Settings::load();
+            register_hotkeys_with(window, &settings);
             LRESULT(0)
         }
         TRAY_CALLBACK_MESSAGE => {
@@ -488,15 +508,18 @@ fn show_tray_menu(window: HWND) {
     }
 }
 
+/// The window handle of the agent, or `None` while it is not running.
+fn agent_window() -> Option<HWND> {
+    let raw = AGENT_WINDOW.load(Ordering::SeqCst);
+    (raw != 0).then_some(HWND(raw as *mut _))
+}
+
 /// Re-registers the global hotkeys after the settings changed.
 ///
 /// The hotkeys belong to the agent's window, so the work has to happen on the
 /// agent's thread. This posts a message that asks the agent to do it.
 pub fn reload_hotkeys(settings: &Settings) -> Result<()> {
-    let thread_id = AGENT_THREAD_ID.load(Ordering::SeqCst);
-    if thread_id == 0 {
-        anyhow::bail!("the agent thread is not running");
-    }
+    let window = agent_window().context("the agent thread is not running")?;
 
     // The settings are handed over through a static, because the window
     // message can only carry a pointer-sized value.
@@ -507,19 +530,33 @@ pub fn reload_hotkeys(settings: &Settings) -> Result<()> {
         *slot = Some(settings.clone());
     }
 
-    // SAFETY: posting a message to our own thread queue is safe.
-    let posted = unsafe {
-        PostThreadMessageW(
-            thread_id,
-            WM_RELOAD_HOTKEYS,
-            WPARAM(0),
-            LPARAM(0),
-        )
-    };
+    // SAFETY: posting a message to the agent window is safe.
+    let posted = unsafe { PostMessageW(Some(window), WM_RELOAD_HOTKEYS, WPARAM(0), LPARAM(0)) };
     if posted.is_err() {
-        anyhow::bail!("the agent thread did not accept the hotkey reload");
+        anyhow::bail!("the agent window did not accept the hotkey reload");
     }
     Ok(())
+}
+
+/// Releases the global hotkeys while the settings window records a shortcut.
+///
+/// The message is posted to the agent window; it unregisters both hotkeys so
+/// that the key presses reach the settings window instead of firing a capture.
+pub fn suspend_hotkeys() {
+    let Some(window) = agent_window() else {
+        return;
+    };
+    // SAFETY: posting a message to the agent window is safe.
+    let _ = unsafe { PostMessageW(Some(window), WM_SUSPEND_HOTKEYS, WPARAM(0), LPARAM(0)) };
+}
+
+/// Registers the global hotkeys again after recording a shortcut.
+pub fn resume_hotkeys() {
+    let Some(window) = agent_window() else {
+        return;
+    };
+    // SAFETY: posting a message to the agent window is safe.
+    let _ = unsafe { PostMessageW(Some(window), WM_RESUME_HOTKEYS, WPARAM(0), LPARAM(0)) };
 }
 
 /// The hotkeys that the agent should register next.
